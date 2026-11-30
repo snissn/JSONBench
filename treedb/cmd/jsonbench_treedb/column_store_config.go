@@ -16,6 +16,8 @@ const (
 	storageLayoutColumnStoreFullPrepared     = "column-store-full-prepared"
 
 	queryModeOneShotEndToEnd     = "one_shot_end_to_end"
+	queryModeColdPerQuery        = "cold_per_query"
+	queryModeSessionRounds       = "session_rounds"
 	queryModeFirstTouchAfterOpen = "first_touch_after_open"
 	queryModeHotPreparedRun      = "hot_prepared_run"
 
@@ -53,6 +55,10 @@ func normalizeQueryMode(raw string) (string, error) {
 	switch strings.ToLower(strings.TrimSpace(raw)) {
 	case "", queryModeOneShotEndToEnd, "one-shot", "one_shot", "oneshot", "one-shot-end-to-end":
 		return queryModeOneShotEndToEnd, nil
+	case queryModeColdPerQuery, "cold-per-query", "cold_open", "cold-open", "cold":
+		return queryModeColdPerQuery, nil
+	case queryModeSessionRounds, "session-rounds", "rounds":
+		return queryModeSessionRounds, nil
 	case queryModeFirstTouchAfterOpen, "first-touch", "first_touch", "first-touch-after-open":
 		return queryModeFirstTouchAfterOpen, nil
 	case queryModeHotPreparedRun, "hot-prepared", "hot_prepared", "prepared", "prepared_run":
@@ -218,6 +224,17 @@ func runNotes(cfg runConfig) []string {
 		}
 	}
 	return notes
+}
+
+func columnStoreConfigForRun(cfg runConfig) (*collections.ColumnStoreConfig, error) {
+	colCfg, err := columnStoreConfigForProjection(cfg.Projection, cfg.StorageLayout, cfg.RetainedPayloadEncoding)
+	if err != nil || colCfg == nil {
+		return colCfg, err
+	}
+	if cfg.MetadataMode == metadataModeNoAggregateMetadata && cfg.StorageLayout == storageLayoutColumnStoreFullPrepared {
+		colCfg.AggregateMetadata = nil
+	}
+	return colCfg, nil
 }
 
 func columnStoreConfigForProjection(projection, storageLayout, retainedPayloadEncoding string) (*collections.ColumnStoreConfig, error) {

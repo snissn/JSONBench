@@ -9,7 +9,7 @@ ROWS="${ROWS:-1000000}"
 QUERY_MODE="${QUERY_MODE:-one_shot_end_to_end}"
 if [[ -z "${TRIES+x}" ]]; then
   case "$QUERY_MODE" in
-    one_shot_end_to_end|one-shot|one_shot|oneshot|one-shot-end-to-end|first_touch_after_open|first-touch|first_touch|first-touch-after-open)
+    one_shot_end_to_end|one-shot|one_shot|oneshot|one-shot-end-to-end|cold_per_query|cold-per-query|cold_open|cold-open|cold|first_touch_after_open|first-touch|first_touch|first-touch-after-open)
       TRIES=1
       ;;
     *)
@@ -17,14 +17,16 @@ if [[ -z "${TRIES+x}" ]]; then
       ;;
   esac
 fi
-METADATA_MODE="${METADATA_MODE:-auto_aggregate_metadata}"
-QUERY_CELLS="${QUERY_CELLS:-q1 q2 q3 q4 q4a q4b q5 qexpr}"
-SUITE="${SUITE:-minimal}"
+METADATA_MODE="${METADATA_MODE:-no_aggregate_metadata}"
+QUERY_CELLS="${QUERY_CELLS:-q1 q2 q3 q4 q5 qexpr}"
+SUITE="${SUITE:-full}"
+PROFILE="${PROFILE:-durable}"
 VALIDATE_RECONSTRUCTION="${VALIDATE_RECONSTRUCTION:-0}"
-TREEDB_ALLOW_ERRORS="${TREEDB_ALLOW_ERRORS:-0}"
+TREEDB_ALLOW_ERRORS="${TREEDB_ALLOW_ERRORS:-1}"
+INCLUDE_MINIMAL_ATTRIBUTION="${INCLUDE_MINIMAL_ATTRIBUTION:-0}"
 if [[ -z "${STORAGE_LAYOUTS:-}" ]]; then
-  STORAGE_LAYOUTS="column-store column-store-prepared"
-  RUN_DEFAULT_METADATA_LAYOUT=1
+  STORAGE_LAYOUTS="column-store-full-prepared"
+  RUN_DEFAULT_METADATA_LAYOUT="$INCLUDE_MINIMAL_ATTRIBUTION"
 else
   RUN_DEFAULT_METADATA_LAYOUT=0
 fi
@@ -146,7 +148,7 @@ run_matrix_cell() {
   VALIDATE_RECONSTRUCTION="$VALIDATE_RECONSTRUCTION" \
   ALLOW_ERRORS="$TREEDB_ALLOW_ERRORS" \
   TRIES="$TRIES" \
-  PROFILE="${PROFILE:-fast}" \
+  PROFILE="${PROFILE:-durable}" \
   DATA_ROOT="${DATA_ROOT:-fast}" \
   BATCH_SIZE="${BATCH_SIZE:-16000}" \
   LOAD_PIPELINE_DEPTH="${LOAD_PIPELINE_DEPTH:-1}" \

@@ -57,6 +57,8 @@ type runConfig struct {
 	EnginePrepareDepth      int
 	EnginePrepareMaxBytes   int64
 	Profile                 string
+	LoadProfileDir          string
+	PrepareProfileDir       string
 	QueryProfileDir         string
 	DataRoot                string
 	Collection              string
@@ -96,13 +98,19 @@ type runResult struct {
 	ColumnReconstructionPolicy    string                                        `json:"column_reconstruction_policy,omitempty"`
 	TypedColumnOwner              string                                        `json:"typed_column_owner,omitempty"`
 	Profile                       string                                        `json:"profile"`
+	LoadProfileDir                string                                        `json:"load_profile_dir,omitempty"`
+	PrepareProfileDir             string                                        `json:"prepare_profile_dir,omitempty"`
 	QueryProfileDir               string                                        `json:"query_profile_dir,omitempty"`
 	DataRoot                      string                                        `json:"data_root"`
 	Load                          loadResult                                    `json:"load"`
+	LoadProfile                   *phaseProfileFiles                            `json:"load_profile,omitempty"`
 	Storage                       storageResult                                 `json:"storage"`
 	Compaction                    *compactionResult                             `json:"compaction,omitempty"`
 	Reconstruction                *reconstructionResult                         `json:"reconstruction,omitempty"`
 	QueryReadyPreparation         *collections.QueryReadyColumnPreparationStats `json:"query_ready_preparation,omitempty"`
+	QueryReadyPrepareSec          float64                                       `json:"query_ready_prepare_seconds,omitempty"`
+	PrepareProfile                *phaseProfileFiles                            `json:"prepare_profile,omitempty"`
+	IngestToQueryReadySec         float64                                       `json:"ingest_to_query_ready_seconds,omitempty"`
 	Queries                       []queryRun                                    `json:"queries"`
 	Command                       []string                                      `json:"command,omitempty"`
 	Notes                         []string                                      `json:"notes,omitempty"`
@@ -247,9 +255,12 @@ type queryRun struct {
 	SQL          string                `json:"sql"`
 	QueryMode    string                `json:"query_mode"`
 	MetadataMode string                `json:"metadata_mode"`
-	AttemptsSec  []float64             `json:"attempts_seconds"`
-	BestSec      float64               `json:"best_seconds"`
-	MedianSec    float64               `json:"median_seconds"`
+	AttemptsSec   []float64             `json:"attempts_seconds"`
+	FirstSec      float64               `json:"first_seconds,omitempty"`
+	BestSec       float64               `json:"best_seconds"`
+	MedianSec     float64               `json:"median_seconds"`
+	MaxSec        float64               `json:"max_seconds,omitempty"`
+	ColdReopenSec float64               `json:"cold_reopen_seconds,omitempty"`
 	RowsScanned  int                   `json:"rows_scanned"`
 	ResultRows   int                   `json:"result_rows"`
 	ResultHash   string                `json:"result_hash"`
@@ -304,7 +315,9 @@ func parseRunFlags(args []string) (runConfig, error) {
 	fs.IntVar(&cfg.EnginePrepareDepth, "engine-prepare-depth", cfg.EnginePrepareDepth, "Engine batches prepared ahead of ordered commit (0 or 1)")
 	fs.Int64Var(&cfg.EnginePrepareMaxBytes, "engine-prepare-max-bytes", cfg.EnginePrepareMaxBytes, "Total in-flight source, prepared batch, and ordered-commit reservation bytes")
 	fs.StringVar(&cfg.Profile, "profile", cfg.Profile, "TreeDB profile: fast, wal_on_fast, durable, bench")
-	fs.StringVar(&cfg.QueryProfileDir, "query-profile-dir", "", "Directory for per-query timed-attempt CPU and allocs pprof artifacts; disabled when empty")
+	fs.StringVar(&cfg.LoadProfileDir, "load-profile-dir", "", "Directory for load-phase CPU and delta allocs pprof artifacts; disabled when empty")
+	fs.StringVar(&cfg.PrepareProfileDir, "prepare-profile-dir", "", "Directory for query-ready preparation CPU and delta allocs pprof artifacts; disabled when empty")
+	fs.StringVar(&cfg.QueryProfileDir, "query-profile-dir", "", "Directory for per-query timed-attempt CPU and delta allocs pprof artifacts; disabled when empty")
 	fs.StringVar(&cfg.DataRoot, "data-root", cfg.DataRoot, "Collection data root storage: fast or compressed")
 	fs.StringVar(&cfg.Collection, "collection", cfg.Collection, "Collection name")
 	fs.BoolVar(&cfg.Checkpoint, "checkpoint", cfg.Checkpoint, "Checkpoint after loading")
@@ -342,6 +355,8 @@ func parseRunFlags(args []string) (runConfig, error) {
 	cfg.RetainedPayloadEncoding = strings.ToLower(strings.TrimSpace(cfg.RetainedPayloadEncoding))
 	cfg.Projection = strings.ToLower(strings.TrimSpace(cfg.Projection))
 	cfg.Profile = strings.ToLower(strings.TrimSpace(cfg.Profile))
+	cfg.LoadProfileDir = strings.TrimSpace(cfg.LoadProfileDir)
+	cfg.PrepareProfileDir = strings.TrimSpace(cfg.PrepareProfileDir)
 	cfg.QueryProfileDir = strings.TrimSpace(cfg.QueryProfileDir)
 	cfg.DataRoot = strings.ToLower(strings.TrimSpace(cfg.DataRoot))
 	cfg.Scale = strings.ToLower(strings.TrimSpace(cfg.Scale))
@@ -449,14 +464,16 @@ func runTreeDBBenchmarkWithOpener(cfg runConfig, open backendOpener) (runResult,
 		}
 		cfg.DBDir = dbDir
 	}
-	if cfg.QueryProfileDir != "" {
-		queryProfileDir, err := expandPath(cfg.QueryProfileDir)
-		if err != nil {
-			return runResult{}, err
-		}
-		cfg.QueryProfileDir = queryProfileDir
-		if err := os.MkdirAll(cfg.QueryProfileDir, 0o755); err != nil {
-			return runResult{}, fmt.Errorf("create query profile dir: %w", err)
+	for _, dirPtr := range []*string{&cfg.LoadProfileDir, &cfg.PrepareProfileDir, &cfg.QueryProfileDir} {
+		if *dirPtr != "" {
+			expanded, err := expandPath(*dirPtr)
+			if err != nil {
+				return runResult{}, err
+			}
+			*dirPtr = expanded
+			if err := os.MkdirAll(*dirPtr, 0o755); err != nil {
+				return runResult{}, fmt.Errorf("create profile dir %s: %w", *dirPtr, err)
+			}
 		}
 	}
 	if cfg.Reset {
@@ -487,7 +504,19 @@ func runTreeDBBenchmarkWithOpener(cfg runConfig, open backendOpener) (runResult,
 	if err != nil {
 		return runResult{}, err
 	}
+	loadProf, err := startPhaseProfile(cfg.LoadProfileDir, "load")
+	if err != nil {
+		return runResult{}, err
+	}
 	load, err := loadData(collection, backend, cfg, files)
+	var loadProfileFiles *phaseProfileFiles
+	if loadProf != nil {
+		pf, profErr := loadProf.Stop(cfg.LoadProfileDir, "load")
+		if pf.Phase != "" {
+			loadProfileFiles = &pf
+		}
+		err = errors.Join(err, profErr)
+	}
 	if err != nil {
 		return runResult{}, err
 	}
@@ -526,8 +555,23 @@ func runTreeDBBenchmarkWithOpener(cfg runConfig, open backendOpener) (runResult,
 	var queryReadyPreparation *collections.QueryReadyColumnPreparedGeneration
 	var queryReadyPreparationStats *collections.QueryReadyColumnPreparationStats
 	var queryReadyFiles *collections.QueryReadyColumnGenerationFiles
+	var queryReadyPrepareSec float64
+	var prepareProfileFiles *phaseProfileFiles
 	if cfg.StorageLayout == storageLayoutColumnStoreFullPrepared {
+		prepProf, profErr := startPhaseProfile(cfg.PrepareProfileDir, "prepare")
+		if profErr != nil {
+			return runResult{}, profErr
+		}
+		prepStart := time.Now()
 		queryReadyPreparation, err = collection.PrepareQueryReadyColumnGeneration(context.Background(), collections.QueryReadyColumnPreparationOptions{})
+		queryReadyPrepareSec = seconds(time.Since(prepStart))
+		if prepProf != nil {
+			pf, stopErr := prepProf.Stop(cfg.PrepareProfileDir, "prepare")
+			if pf.Phase != "" {
+				prepareProfileFiles = &pf
+			}
+			err = errors.Join(err, stopErr)
+		}
 		if err != nil {
 			return runResult{}, fmt.Errorf("prepare query-ready column generation: %w", err)
 		}
@@ -535,7 +579,28 @@ func runTreeDBBenchmarkWithOpener(cfg runConfig, open backendOpener) (runResult,
 		files := queryReadyPreparation.Files()
 		queryReadyPreparationStats, queryReadyFiles = &stats, &files
 	}
-	queryResults, err := runQueries(collection, cfg, load.Rows, queryReadyFiles)
+	reopenForQuery := func() (*collections.Collection, time.Duration, error) {
+		reopenStart := time.Now()
+		if cleanup != nil {
+			if err := cleanup(); err != nil {
+				return nil, 0, fmt.Errorf("close backend before cold query reopen: %w", err)
+			}
+			cleanup = nil
+		}
+		reopenedBackend, reopenedCleanup, reopenErr := open(cfg)
+		if reopenErr != nil {
+			return nil, 0, fmt.Errorf("reopen backend for cold query: %w", reopenErr)
+		}
+		backend, cleanup = reopenedBackend, reopenedCleanup
+		manager = collections.NewCollectionManager(backend)
+		reopenedCol, colErr := manager.OpenCollection(cfg.Collection)
+		if colErr != nil {
+			return nil, 0, fmt.Errorf("reopen collection for cold query: %w", colErr)
+		}
+		collection = reopenedCol
+		return collection, time.Since(reopenStart), nil
+	}
+	queryResults, err := runQueries(collection, cfg, load.Rows, queryReadyFiles, reopenForQuery)
 	if queryReadyPreparation != nil {
 		err = errors.Join(err, queryReadyPreparation.Close())
 	}
@@ -584,14 +649,20 @@ func runTreeDBBenchmarkWithOpener(cfg runConfig, open backendOpener) (runResult,
 		ColumnReconstructionPolicy:    columnStoreReconstructionPolicy(cfg),
 		TypedColumnOwner:              columnStoreTypedColumnOwner(cfg),
 		Profile:                       cfg.Profile,
+		LoadProfileDir:                cfg.LoadProfileDir,
+		PrepareProfileDir:             cfg.PrepareProfileDir,
 		QueryProfileDir:               cfg.QueryProfileDir,
 		DataRoot:                      cfg.DataRoot,
 		Load:                          load,
+		LoadProfile:                   loadProfileFiles,
 		Storage:                       storage,
 		Compaction:                    compaction,
 		Reconstruction:                reconstruction,
 		Queries:                       queryResults,
 		QueryReadyPreparation:         queryReadyPreparationStats,
+		QueryReadyPrepareSec:          queryReadyPrepareSec,
+		PrepareProfile:                prepareProfileFiles,
+		IngestToQueryReadySec:         load.WallSec + func() float64 { if compaction != nil { return compaction.WallSec }; return 0 }() + queryReadyPrepareSec,
 		Notes:                         runNotes(cfg),
 	}, nil
 }
@@ -601,6 +672,10 @@ func validateQueryModeAttempts(queryMode string, tries int) error {
 	case queryModeOneShotEndToEnd:
 		if tries != 1 {
 			return errors.New("-query-mode one_shot_end_to_end measures one submitted execution; pass -tries 1")
+		}
+	case queryModeColdPerQuery:
+		if tries != 1 {
+			return errors.New("-query-mode cold_per_query measures one cold-open execution per query; pass -tries 1")
 		}
 	case queryModeFirstTouchAfterOpen:
 		if tries != 1 {
@@ -694,7 +769,7 @@ func createCollection(manager *collections.CollectionManager, cfg runConfig) (*c
 	}
 	var columnStore *collections.ColumnStoreConfig
 	if isColumnStoreLayout(cfg.StorageLayout) {
-		columnStore, err = columnStoreConfigForProjection(cfg.Projection, cfg.StorageLayout, cfg.RetainedPayloadEncoding)
+		columnStore, err = columnStoreConfigForRun(cfg)
 		if err != nil {
 			return nil, err
 		}

@@ -11,7 +11,8 @@ OUT_DIR="${OUT_DIR:-/tmp/jsonbench_preferred_columnstore_clickhouse_$(date -u +%
 GOMAP_REPLACE="${GOMAP_REPLACE:-}"
 CLICKHOUSE_BIN="${CLICKHOUSE_BIN:-clickhouse}"
 RUN_TREEDB="${RUN_TREEDB:-1}"
-RUN_CLICKHOUSE="${RUN_CLICKHOUSE:-1}"
+RUN_CLICKHOUSE="${RUN_CLICKHOUSE:-0}"
+RUN_QUERY_SHAPED_ATTRIBUTION="${RUN_QUERY_SHAPED_ATTRIBUTION:-0}"
 CLICKHOUSE_ALLOW_ERRORS="${CLICKHOUSE_ALLOW_ERRORS:-1}"
 TREEDB_ALLOW_ERRORS="${TREEDB_ALLOW_ERRORS:-$CLICKHOUSE_ALLOW_ERRORS}"
 CLICKHOUSE_MAX_FILES="${CLICKHOUSE_MAX_FILES:-}"
@@ -20,7 +21,7 @@ TREEDB_QUERY_STORAGE_LAYOUTS="${TREEDB_QUERY_STORAGE_LAYOUTS:-column-store-prepa
 TREEDB_QUERY_MODE="${TREEDB_QUERY_MODE:-${QUERY_MODE:-one_shot_end_to_end}}"
 if [[ -z "${TRIES+x}" ]]; then
   case "$TREEDB_QUERY_MODE" in
-    one_shot_end_to_end|one-shot|one_shot|oneshot|one-shot-end-to-end|first_touch_after_open|first-touch|first_touch|first-touch-after-open)
+    one_shot_end_to_end|one-shot|one_shot|oneshot|one-shot-end-to-end|cold_per_query|cold-per-query|cold_open|cold-open|cold|first_touch_after_open|first-touch|first_touch|first-touch-after-open)
       TRIES=1
       ;;
     *)
@@ -28,7 +29,7 @@ if [[ -z "${TRIES+x}" ]]; then
       ;;
   esac
 fi
-TREEDB_METADATA_MODE="${TREEDB_METADATA_MODE:-${METADATA_MODE:-auto_aggregate_metadata}}"
+TREEDB_METADATA_MODE="${TREEDB_METADATA_MODE:-${METADATA_MODE:-no_aggregate_metadata}}"
 TREEDB_COMPACT_AFTER_LOAD="${TREEDB_COMPACT_AFTER_LOAD:-0}"
 TREEDB_VALIDATE_RECONSTRUCTION="${TREEDB_VALIDATE_RECONSTRUCTION:-0}"
 TREEDB_RESULT="${TREEDB_RESULT:-}"
@@ -162,19 +163,21 @@ run_treedb() {
   OUT_DIR="$TREE_OUT" \
   ./run_columnstore_benchmark.sh
 
-  echo "==> TreeDB query-shaped attribution rows"
-  DATA_DIR="$DATA_DIR" \
-  ROWS="$ROWS" \
-  TRIES="$TRIES" \
-  GOMAP_REPLACE="$GOMAP_REPLACE" \
-  STORAGE_LAYOUTS="$TREEDB_QUERY_STORAGE_LAYOUTS" \
-  QUERY_MODE="$TREEDB_QUERY_MODE" \
-  METADATA_MODE="$TREEDB_METADATA_MODE" \
-  SUITE="minimal" \
-  QUERY_CELLS="q1 q2 q3 q4 q4a q4b q5 qexpr" \
-  TREEDB_ALLOW_ERRORS="$TREEDB_ALLOW_ERRORS" \
-  OUT_DIR="$TREE_OUT" \
-  ./run_columnstore_benchmark.sh
+  if bool_enabled "$RUN_QUERY_SHAPED_ATTRIBUTION"; then
+    echo "==> TreeDB query-shaped attribution rows"
+    DATA_DIR="$DATA_DIR" \
+    ROWS="$ROWS" \
+    TRIES="$TRIES" \
+    GOMAP_REPLACE="$GOMAP_REPLACE" \
+    STORAGE_LAYOUTS="$TREEDB_QUERY_STORAGE_LAYOUTS" \
+    QUERY_MODE="$TREEDB_QUERY_MODE" \
+    METADATA_MODE="$TREEDB_METADATA_MODE" \
+    SUITE="minimal" \
+    QUERY_CELLS="q1 q2 q3 q4 q5 qexpr" \
+    TREEDB_ALLOW_ERRORS="$TREEDB_ALLOW_ERRORS" \
+    OUT_DIR="$TREE_OUT" \
+    ./run_columnstore_benchmark.sh
+  fi
 }
 
 clickhouse_query() {
@@ -361,7 +364,15 @@ write_summary() {
     TREEDB_RESULT="$TREE_OUT/report.json"
   fi
   if [[ -z "$CLICKHOUSE_RESULT" ]]; then
-    CLICKHOUSE_RESULT="$CLICKHOUSE_OUT/result.json"
+    if [[ -f "$CLICKHOUSE_OUT/result.json" ]]; then
+      CLICKHOUSE_RESULT="$CLICKHOUSE_OUT/result.json"
+    elif [[ "$ROWS" == "1000000" && -f "$PROJECT_DIR/clickhouse/results/m6i.8xlarge_bluesky_1m.json" ]]; then
+      CLICKHOUSE_RESULT="$PROJECT_DIR/clickhouse/results/m6i.8xlarge_bluesky_1m.json"
+    elif [[ "$ROWS" == "10000000" && -f "$PROJECT_DIR/clickhouse/results/m6i.8xlarge_bluesky_10m.json" ]]; then
+      CLICKHOUSE_RESULT="$PROJECT_DIR/clickhouse/results/m6i.8xlarge_bluesky_10m.json"
+    else
+      CLICKHOUSE_RESULT="$CLICKHOUSE_OUT/result.json"
+    fi
   fi
   export OUT_DIR TREE_OUT CLICKHOUSE_OUT SUMMARY_OUT ROWS TRIES GOMAP_REPLACE TREEDB_RESULT CLICKHOUSE_RESULT
   python3 - <<'PY' > "$SUMMARY_OUT"
@@ -387,10 +398,10 @@ def load_json(path):
 tree_doc = load_json(os.environ["TREEDB_RESULT"])
 ch_doc = load_json(os.environ["CLICKHOUSE_RESULT"])
 ch_times = ch_doc["result"]
-if len(ch_times) < 6:
-    raise ValueError(f"ClickHouse result has {len(ch_times)} query rows, expected at least 6")
+if len(ch_times) < 5:
+    raise ValueError(f"ClickHouse result has {len(ch_times)} query rows, expected at least 5")
 
-queries = ["q1", "q2", "q3", "q4", "q4a", "q4b", "q5", "qexpr"]
+queries = ["q1", "q2", "q3", "q4", "q5", "qexpr"]
 clickhouse_query_index = {
     "q1": 0,
     "q2": 1,
@@ -629,27 +640,39 @@ print("## Full-data storage headline")
 print()
 print("| system/layout | query | best | loaded rows/s | scanned rows | storage | typed part | WAL | load | TreeDB vs ClickHouse |")
 print("|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|")
+def ch_attempt_or_none(qname):
+    qidx = clickhouse_query_index[qname]
+    if qidx >= len(ch_times) or not ch_times[qidx]:
+        return None
+    return ch_times[qidx]
+
 for idx, query in enumerate(queries):
     tree = tree_storage_rows[query]
-    ch_best = best(ch_times[clickhouse_query_index[query]])
+    ch_vals = ch_attempt_or_none(query)
+    ch_best = median(ch_vals) if ch_vals else None
     label = tree.get("storage_layout", "column-store-full")
     scanned = tree.get("rows_scanned", 0)
     tree_dataset_size = tree.get("dataset_size", rows_requested)
-    tree_rps = rows_per_second(tree_dataset_size, tree["best_seconds"])
+    tree_sec = tree.get("first_seconds") or tree["best_seconds"]
+    tree_rps = rows_per_second(tree_dataset_size, tree_sec)
     if scanned == 0:
         tree_rps += " logical"
+    durable_bytes = tree.get("storage_durable_bytes_wal_excluded", tree.get("storage_bytes", 0))
+    cmp_str = comparison(tree_sec, ch_best) if ch_best is not None else "n/a"
     print(
-        f"| TreeDB {label} | {query} | {seconds(tree['best_seconds'])} | {tree_rps} | "
-        f"{count(scanned) if scanned else '0'} | {byte_count(tree.get('storage_bytes', 0))} | "
+        f"| TreeDB {label} | {query} | {seconds(tree_sec)} | {tree_rps} | "
+        f"{count(scanned) if scanned else '0'} | {byte_count(durable_bytes)} | "
         f"{byte_count(tree.get('storage_typed_column_part_bytes', 0))} | "
         f"{byte_count(tree.get('storage_wal_bytes', 0))} | "
-        f"{seconds(tree.get('load_seconds', 0))} | {comparison(tree['best_seconds'], ch_best)} |"
+        f"{seconds_or_na(tree.get('load_seconds', 0))} | {cmp_str} |"
     )
-    print(
-        f"| ClickHouse JSON | {query} | {seconds(ch_best)} | "
-        f"{rows_per_second(ch_doc['dataset_size'], ch_best)} | {count(ch_doc['dataset_size'])} | "
-        f"{byte_count(ch_doc['total_size'])} | n/a | n/a | {seconds(ch_doc.get('load_seconds', 0))} | baseline |"
-    )
+    if ch_best is not None:
+        ch_label = f"{seconds(ch_best)} (1st: {seconds(ch_vals[0])})" if len(ch_vals) > 1 else seconds(ch_best)
+        print(
+            f"| ClickHouse JSON | {query} | {ch_label} | "
+            f"{rows_per_second(ch_doc['dataset_size'], ch_best)} | {count(ch_doc['dataset_size'])} | "
+            f"{byte_count(ch_doc['total_size'])} | n/a | n/a | {seconds_or_na(ch_doc.get('load_seconds', 0))} | baseline |"
+        )
 print()
 sample_storage = tree_storage_rows[queries[0]]
 print("Full-data TreeDB storage row labels:")
@@ -666,7 +689,8 @@ print("| system/layout | query | rows loaded | load | insert | storage (TreeDB W
 print("|---|---:|---:|---:|---:|---:|---|---|---:|---:|---:|---:|---:|---|---|---|---|---|---|---|")
 for query in queries:
     tree = tree_storage_rows[query]
-    ch_best = best(ch_times[clickhouse_query_index[query]])
+    ch_vals = ch_attempt_or_none(query)
+    ch_best = median(ch_vals) if ch_vals else None
     label = tree.get("storage_layout", "column-store-full")
     print(
         f"| TreeDB {label} | {query} | {count(tree.get('dataset_size', rows_requested))} | "
@@ -678,13 +702,14 @@ for query in queries:
         f"{expression_evidence(tree)} | {bytes_read_decoded(tree)} | {materializations(tree)} | {aggregate_metadata_status(tree)} | "
         f"{topk_sort_status(tree)} | {yes_no(tree.get('json_reconstruction_used', False))} | n/a |"
     )
-    print(
-        f"| ClickHouse JSON | {query} | {count(clickhouse_loaded_rows)} | "
-        f"{seconds_or_na(ch_doc.get('load_seconds', 0))} | n/a | {byte_count(ch_doc.get('total_size', 0))} | "
-        f"clickhouse_local_sql_end_to_end | {clickhouse_metadata_mode} | n/a | n/a | n/a | "
-        f"{seconds(ch_best)} | {count(clickhouse_loaded_rows)} | n/a | n/a | n/a | no | no | "
-        f"JSONAsObject | {clickhouse_mode} |"
-    )
+    if ch_best is not None:
+        print(
+            f"| ClickHouse JSON | {query} | {count(clickhouse_loaded_rows)} | "
+            f"{seconds_or_na(ch_doc.get('load_seconds', 0))} | n/a | {byte_count(ch_doc.get('total_size', 0))} | "
+            f"clickhouse_local_sql_end_to_end | {clickhouse_metadata_mode} | n/a | n/a | n/a | "
+            f"{seconds(ch_best)} | {count(clickhouse_loaded_rows)} | n/a | n/a | n/a | no | no | "
+            f"JSONAsObject | {clickhouse_mode} |"
+        )
 print()
 print("## Metadata cost accounting")
 print()

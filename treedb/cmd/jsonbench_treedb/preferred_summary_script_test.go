@@ -38,6 +38,7 @@ func TestPreferredScriptUsesFullDataStorageHeadline(t *testing.T) {
 		"ROWS=6",
 		"TRIES=1",
 		"RUN_CLICKHOUSE=0",
+		"RUN_QUERY_SHAPED_ATTRIBUTION=1",
 		"CLICKHOUSE_RESULT="+clickHouseResult,
 		"QUERY_MODE=one_shot_end_to_end",
 		"METADATA_MODE=no_aggregate_metadata",

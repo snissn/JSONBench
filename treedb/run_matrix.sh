@@ -9,14 +9,18 @@ STORAGE_LAYOUTS="${STORAGE_LAYOUTS:-row}"
 QUERY_MODE="${QUERY_MODE:-one_shot_end_to_end}"
 METADATA_MODE="${METADATA_MODE:-auto_aggregate_metadata}"
 SUITE="${SUITE:-minimal}"
-QUERY_CELLS="${QUERY_CELLS:-q1 q2 q3 q4 q4a q4b q5 qexpr}"
+QUERY_CELLS="${QUERY_CELLS:-q1 q2 q3 q4 q5 qexpr}"
+LOAD_PROFILE_DIR="${LOAD_PROFILE_DIR:-}"
+PREPARE_PROFILE_DIR="${PREPARE_PROFILE_DIR:-}"
+QUERY_PROFILE_DIR="${QUERY_PROFILE_DIR:-}"
+JSONBENCH_BIN="${JSONBENCH_BIN:-}"
 BATCH_SIZE="${BATCH_SIZE:-16000}"
 LOAD_PIPELINE_DEPTH="${LOAD_PIPELINE_DEPTH:-1}"
 ENGINE_PREPARE_DEPTH="${ENGINE_PREPARE_DEPTH:-1}"
 ENGINE_PREPARE_MAX_BYTES="${ENGINE_PREPARE_MAX_BYTES:-4831838208}"
 if [[ -z "${TRIES+x}" ]]; then
   case "$QUERY_MODE" in
-    one_shot_end_to_end|one-shot|one_shot|oneshot|one-shot-end-to-end|first_touch_after_open|first-touch|first_touch|first-touch-after-open)
+    one_shot_end_to_end|one-shot|one_shot|oneshot|one-shot-end-to-end|cold_per_query|cold-per-query|cold_open|cold-open|cold|first_touch_after_open|first-touch|first_touch|first-touch-after-open)
       TRIES=1
       ;;
     *)
@@ -121,6 +125,11 @@ while [[ $# -gt 0 ]]; do
 done
 
 mkdir -p "$OUT_DIR"
+if [[ -z "$JSONBENCH_BIN" ]]; then
+  mkdir -p "$OUT_DIR/bin"
+  JSONBENCH_BIN="$OUT_DIR/bin/jsonbench_treedb"
+  go build -o "$JSONBENCH_BIN" ./cmd/jsonbench_treedb
+fi
 
 case "$SUITE" in
   minimal|full|all)
@@ -195,7 +204,7 @@ run_cell() {
   mkdir -p "$cell_dir"
   echo "==> $cell ($row_label)"
   local cmd=(
-    go run ./cmd/jsonbench_treedb run
+    "$JSONBENCH_BIN" run
     -data-dir "$DATA_DIR" \
     -db-dir "$cell_dir/db" \
     -reset \
@@ -227,6 +236,15 @@ run_cell() {
   fi
   if [[ ${#allow_errors_arg[@]} -gt 0 ]]; then
     cmd+=("${allow_errors_arg[@]}")
+  fi
+  if [[ -n "$LOAD_PROFILE_DIR" ]]; then
+    cmd+=(-load-profile-dir "$LOAD_PROFILE_DIR")
+  fi
+  if [[ -n "$PREPARE_PROFILE_DIR" ]]; then
+    cmd+=(-prepare-profile-dir "$PREPARE_PROFILE_DIR")
+  fi
+  if [[ -n "$QUERY_PROFILE_DIR" ]]; then
+    cmd+=(-query-profile-dir "$QUERY_PROFILE_DIR")
   fi
   cmd+=(
     -out "$cell_dir/result.json"
@@ -260,7 +278,7 @@ for scale in $SCALES; do
   done
 done
 
-go run ./cmd/jsonbench_treedb report \
+"$JSONBENCH_BIN" report \
   -results-dir "$OUT_DIR" \
   -duckdb-results-dir "$DUCKDB_RESULTS_DIR" \
   -duckdb-scales "$DUCKDB_SCALES" \
