@@ -174,6 +174,10 @@ func syntheticRowDocs(projection string) [][]byte {
 			[]byte(`{"did":"did:plc:float-ts","time_us":1725500003500000.9,"kind":"commit","commit":{"operation":"create","collection":"app.bsky.feed.post"}}`),
 			[]byte(`{"did":"did:plc:bool-event","kind":"commit","commit":{"operation":"create","collection":true}}`),
 			[]byte(`{"did":12345,"time_us":0,"kind":"commit","commit":{"operation":"create","collection":"app.bsky.feed.post"}}`),
+			[]byte(`{"did":1234567.5,"time_us":1725500004000000,"kind":"commit","commit":{"operation":"create","collection":1234567.5}}`),
+			[]byte(`{"did":"1234567.5","time_us":1725500005000000,"kind":"commit","commit":{"operation":"create","collection":"1234567.5"}}`),
+			[]byte(`{"did":1234567.5,"time_us":1725500006000000,"kind":"commit","commit":{"operation":"create","collection":"app.bsky.feed.post"}}`),
+			[]byte(`{"did":"1234567.5","time_us":1725500009000000,"kind":"commit","commit":{"operation":"create","collection":"app.bsky.feed.post"}}`),
 		}
 		// Add enough extra rows to exercise parallel multi-range scans.
 		for i := 0; i < 240; i++ {
@@ -215,6 +219,10 @@ func syntheticRowDocs(projection string) [][]byte {
 		[]byte(`{"did":"did:plc:float-ts","time_us":1725500003500000.9,"kind":"commit","operation":"create","event":"app.bsky.feed.post"}`),
 		[]byte(`{"did":"did:plc:bool-event","kind":"commit","operation":"create","event":true}`),
 		[]byte(`{"did":12345,"time_us":0,"kind":"commit","operation":"create","event":"app.bsky.feed.post"}`),
+		[]byte(`{"did":1234567.5,"time_us":1725500004000000,"kind":"commit","operation":"create","event":1234567.5}`),
+		[]byte(`{"did":"1234567.5","time_us":1725500005000000,"kind":"commit","operation":"create","event":"1234567.5"}`),
+		[]byte(`{"did":1234567.5,"time_us":1725500006000000,"kind":"commit","operation":"create","event":"app.bsky.feed.post"}`),
+		[]byte(`{"did":"1234567.5","time_us":1725500009000000,"kind":"commit","operation":"create","event":"app.bsky.feed.post"}`),
 	}
 	for i := 0; i < 240; i++ {
 		col := "app.bsky.feed.like"

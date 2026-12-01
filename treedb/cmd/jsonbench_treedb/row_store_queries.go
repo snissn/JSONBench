@@ -81,7 +81,8 @@ func projectedScalarBytes(s collections.ProjectedScalar, scratch []byte) []byte 
 	case collections.ProjectedScalarInt64:
 		return strconv.AppendInt(scratch[:0], s.Int64, 10)
 	case collections.ProjectedScalarFloat64:
-		return strconv.AppendFloat(scratch[:0], s.Float64, 'g', -1, 64)
+		// Match gjson.Result.String() which formats non-integer JSON numbers with 'f'.
+		return strconv.AppendFloat(scratch[:0], s.Float64, 'f', -1, 64)
 	case collections.ProjectedScalarOther:
 		return s.Bytes
 	default:
