@@ -158,6 +158,16 @@ func TestFullColumnStoreLayoutsMatchFullRowFixture(t *testing.T) {
 					t.Fatalf("%s %s result hash=%s want row hash=%s", layout, query.Name, got, want)
 				}
 				if layout == storageLayoutColumnStoreFullPrepared {
+					if query.Name == "q1" || query.Name == "q3" {
+						if query.RowsScanned != 0 {
+							t.Fatalf("%s %s rows_scanned=%d want 0 (aggregate metadata)", layout, query.Name, query.RowsScanned)
+						}
+						if !query.Diagnostics.AggregateMetadataUsed {
+							t.Fatalf("%s %s aggregate_metadata_used=false diagnostics=%+v", layout, query.Name, query.Diagnostics)
+						}
+						assertColumnPhysicalQueryDiagnostics(t, query, expectedPhysicalQueryCount(query.Name))
+						continue
+					}
 					if got, want := query.RowsScanned, rowQuery.RowsScanned; got != want {
 						t.Fatalf("%s %s rows_scanned=%d want query-ready scan %d", layout, query.Name, got, want)
 					}
@@ -193,7 +203,7 @@ func TestColumnPhysicalRequestBoundedTopKLayouts(t *testing.T) {
 		{name: "full prepared q4", layout: storageLayoutColumnStoreFullPrepared, query: "q4", wantTopK: 3, wantOrder: collections.ColumnPhysicalQueryTopKInt64Asc, wantPredicate: true},
 		{name: "full prepared q4a", layout: storageLayoutColumnStoreFullPrepared, query: "q4a", wantTopK: 3, wantOrder: collections.ColumnPhysicalQueryTopKInt64Asc, wantPredicate: true},
 		{name: "full prepared q4b", layout: storageLayoutColumnStoreFullPrepared, query: "q4b", wantTopK: 3, wantOrder: collections.ColumnPhysicalQueryTopKInt64Asc, wantPredicate: true},
-		{name: "full prepared q5", layout: storageLayoutColumnStoreFullPrepared, query: "q5", wantTopK: 3, wantOrder: collections.ColumnPhysicalQueryTopKInt64Desc, wantMetadata: columnStoreQ5AggregateMetadataName, wantPredicate: true},
+		{name: "full prepared q5", layout: storageLayoutColumnStoreFullPrepared, query: "q5", wantTopK: 3, wantOrder: collections.ColumnPhysicalQueryTopKInt64Desc, wantPredicate: true},
 		{name: "metadata q4", layout: storageLayoutColumnStorePreparedMetadata, query: "q4", wantTopK: 3, wantOrder: collections.ColumnPhysicalQueryTopKInt64Asc, wantMetadata: columnStoreTopKAggregateMetadataName},
 		{name: "metadata q4a", layout: storageLayoutColumnStorePreparedMetadata, query: "q4a", wantTopK: 3, wantOrder: collections.ColumnPhysicalQueryTopKInt64Asc, wantMetadata: columnStoreTopKAggregateMetadataName},
 		{name: "metadata q4b", layout: storageLayoutColumnStorePreparedMetadata, query: "q4b", wantTopK: 3, wantOrder: collections.ColumnPhysicalQueryTopKInt64Asc, wantMetadata: columnStoreTopKAggregateMetadataName},
@@ -271,7 +281,7 @@ func TestFullColumnStoreLayoutsDeclareNullableStringColumns(t *testing.T) {
 			t.Fatalf("query-shaped column %q nullable=true", col.Name)
 		}
 	}
-	if got, want := len(full.AggregateMetadata), 3; got != want {
+	if got, want := len(full.AggregateMetadata), 2; got != want {
 		t.Fatalf("full-data aggregate metadata count=%d want %d: %+v", got, want, full.AggregateMetadata)
 	}
 }
@@ -711,6 +721,7 @@ func TestFullPreparedRoutesAllJSONBenchQueriesThroughQueryReadyBaseDelta(t *test
 	for _, mode := range []string{queryModeOneShotEndToEnd, queryModeHotPreparedRun} {
 		t.Run(mode, func(t *testing.T) {
 			cfg := runFullFixtureConfig(storageLayoutColumnStoreFullPrepared, false)
+			cfg.MetadataMode = metadataModeNoAggregateMetadata
 			cfg.QueryMode = mode
 			if mode == queryModeHotPreparedRun {
 				cfg.Tries = 2
@@ -740,6 +751,52 @@ func TestFullPreparedRoutesAllJSONBenchQueriesThroughQueryReadyBaseDelta(t *test
 					if !strings.Contains(string(raw), field) {
 						t.Fatalf("%s serialized diagnostics missing %s: %s", query.Name, field, raw)
 					}
+				}
+			}
+		})
+	}
+}
+
+func TestFullPreparedAutoAggregateMetadataRoutesLowCardinalityRollupsAndQueryReadyScans(t *testing.T) {
+	row := runJSONBenchFullFixtureCell(t, storageLayoutRow, false)
+	want := make(map[string]queryRun, len(row.Queries))
+	for _, query := range row.Queries {
+		want[query.Name] = query
+	}
+	for _, mode := range []string{queryModeOneShotEndToEnd, queryModeHotPreparedRun} {
+		t.Run(mode, func(t *testing.T) {
+			cfg := runFullFixtureConfig(storageLayoutColumnStoreFullPrepared, false)
+			cfg.MetadataMode = metadataModeAutoAggregateMetadata
+			cfg.QueryMode = mode
+			if mode == queryModeHotPreparedRun {
+				cfg.Tries = 2
+			}
+			result := runJSONBenchConfig(t, cfg)
+			if result.QueryReadyPreparation == nil || result.QueryReadyPreparation.SourceParts == 0 || result.QueryReadyPreparation.OutputBytes == 0 {
+				t.Fatalf("missing query-ready preparation stats: %+v", result.QueryReadyPreparation)
+			}
+			for _, query := range result.Queries {
+				rowQuery, ok := want[query.Name]
+				if !ok {
+					t.Fatalf("unexpected query %q", query.Name)
+				}
+				if got, wantHash := query.ResultHash, rowQuery.ResultHash; got != wantHash {
+					t.Fatalf("%s result hash=%s want %s", query.Name, got, wantHash)
+				}
+				if query.Name == "q1" || query.Name == "q3" {
+					if query.RowsScanned != 0 {
+						t.Fatalf("%s rows_scanned=%d want 0", query.Name, query.RowsScanned)
+					}
+					if !query.Diagnostics.AggregateMetadataUsed {
+						t.Fatalf("%s aggregate_metadata_used=false diagnostics=%+v", query.Name, query.Diagnostics)
+					}
+					continue
+				}
+				if query.Diagnostics.AggregateMetadataUsed {
+					t.Fatalf("%s unexpectedly used aggregate metadata: %+v", query.Name, query.Diagnostics)
+				}
+				if query.Diagnostics.StorageSource != "query_ready_base_delta" || query.Diagnostics.QueryReadyEncodedExecutions != 1 {
+					t.Fatalf("%s expected query_ready_base_delta execution, got %+v", query.Name, query.Diagnostics)
 				}
 			}
 		})

@@ -26,7 +26,6 @@ const (
 
 	columnStoreQ1AggregateMetadataName   = "event_count"
 	columnStoreQ3AggregateMetadataName   = "feed_event_hour_count"
-	columnStoreQ5AggregateMetadataName   = "post_time_us_minmax"
 	columnStoreTopKAggregateMetadataName = "min_time_us"
 )
 
@@ -148,8 +147,6 @@ func columnStoreAggregateMetadataNameForQuery(layout, query string) (string, boo
 			return columnStoreQ1AggregateMetadataName, true
 		case "q3":
 			return columnStoreQ3AggregateMetadataName, true
-		case "q5":
-			return columnStoreQ5AggregateMetadataName, true
 		default:
 			return "", false
 		}
@@ -201,7 +198,11 @@ func runNotes(cfg runConfig) []string {
 		}
 		notes = append(notes, inputNotes...)
 		if cfg.StorageLayout == storageLayoutColumnStoreFullPrepared {
-			notes = append(notes, "column-store-full-prepared reopens the database, builds one query-ready base generation from recovery-authoritative typed-column parts outside timed query attempts, and routes q1-q5 plus qexpr through encoded base-plus-delta execution. hot_prepared_run also opens each exact physical runner outside timed attempts. query-ready execution does not use aggregate-metadata answers, legacy execution, document materialization, or precomputed qexpr answers; generation preparation time, memory bounds, allocation/copy accounting, and output bytes are reported separately.")
+			if cfg.MetadataMode == metadataModeNoAggregateMetadata {
+				notes = append(notes, "column-store-full-prepared with no_aggregate_metadata declares no aggregate metadata, reopens the database, builds one query-ready base generation from recovery-authoritative typed-column parts outside timed query attempts, and routes q1-q5 plus qexpr through encoded base-plus-delta execution. hot_prepared_run also opens each exact physical runner outside timed attempts; generation preparation time, memory bounds, allocation/copy accounting, and output bytes are reported separately.")
+			} else {
+				notes = append(notes, "column-store-full-prepared with auto_aggregate_metadata declares compact low-cardinality aggregate metadata for q1 (event_count) and q3 (feed_event_hour_count), builds one query-ready base generation from recovery-authoritative typed-column parts outside timed query attempts, and routes q2, q4, q5, and qexpr through encoded base-plus-delta execution. hot_prepared_run also opens each exact physical runner outside timed attempts; generation preparation time, memory bounds, allocation/copy accounting, and output bytes are reported separately.")
+			}
 		}
 		return notes
 	}
@@ -305,13 +306,6 @@ func columnStoreFullPreparedAggregateMetadata() []collections.ColumnAggregateMet
 			GroupColumn: "event",
 			Kind:        collections.ColumnAggregateGroupHourCount,
 			Predicates:  columnStoreQ3Predicates(),
-		},
-		{
-			Name:        columnStoreQ5AggregateMetadataName,
-			Column:      "time_us",
-			GroupColumn: "did",
-			Kind:        collections.ColumnAggregateMin,
-			Predicates:  columnStorePostPredicates(),
 		},
 	}
 }
