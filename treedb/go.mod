@@ -3,7 +3,7 @@ module jsonbench-treedb
 go 1.26
 
 require (
-	github.com/snissn/gomap v0.6.2-0.20261201204723-af7b10ea3c19
+	github.com/snissn/gomap v0.6.2-0.20261201213626-b3c6f9864a18
 	github.com/tidwall/gjson v1.14.3
 )
 
