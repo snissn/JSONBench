@@ -54,6 +54,7 @@ type runConfig struct {
 	Queries                 []string
 	BatchSize               int
 	LoadPipelineDepth       int
+	LoadReaders             int
 	EnginePrepareDepth      int
 	EnginePrepareMaxBytes   int64
 	Profile                 string
@@ -282,6 +283,7 @@ func parseRunFlags(args []string) (runConfig, error) {
 		Projection:            "full",
 		BatchSize:             defaultBatchSize,
 		LoadPipelineDepth:     1,
+		LoadReaders:           1,
 		EnginePrepareDepth:    1,
 		EnginePrepareMaxBytes: 9 << 29,
 		Profile:               "fast",
@@ -312,6 +314,7 @@ func parseRunFlags(args []string) (runConfig, error) {
 	fs.StringVar(&queryList, "queries", "all", "Comma-separated query names: all, q1, q2, q3, q4, q4a, q4b, q5, qexpr")
 	fs.IntVar(&cfg.BatchSize, "batch-size", cfg.BatchSize, "Documents per InsertBatch")
 	fs.IntVar(&cfg.LoadPipelineDepth, "load-pipeline-depth", cfg.LoadPipelineDepth, "Prepared load batches queued ahead of InsertBatch; 0 preserves serial loading")
+	fs.IntVar(&cfg.LoadReaders, "load-readers", cfg.LoadReaders, "Parallel input file decompression/validation readers (1=serial, >1=parallel ordered)")
 	fs.IntVar(&cfg.EnginePrepareDepth, "engine-prepare-depth", cfg.EnginePrepareDepth, "Engine batches prepared ahead of ordered commit (0 or 1)")
 	fs.Int64Var(&cfg.EnginePrepareMaxBytes, "engine-prepare-max-bytes", cfg.EnginePrepareMaxBytes, "Total in-flight source, prepared batch, and ordered-commit reservation bytes")
 	fs.StringVar(&cfg.Profile, "profile", cfg.Profile, "TreeDB profile: fast, wal_on_fast, durable, bench")
@@ -1046,17 +1049,21 @@ func loadData(collection *collections.Collection, backend *backenddb.DB, cfg run
 			return nil
 		}
 
-		for _, path := range files {
+		var parallelChans []chan parsedLineChunk
+		var stopParallel func()
+		maxInputLineBytes := 1 << 30
+		if engineTarget {
+			maxInputLineBytes = 1 << 20
+		}
+		if cfg.LoadReaders > 1 && len(files) > 1 {
+			parallelChans, stopParallel = startParallelFileReaders(ctx, files, maxInputLineBytes, cfg.LoadReaders)
+			defer stopParallel()
+		}
+		for fileIdx, path := range files {
 			if targetReached() {
 				break
 			}
-			maxInputLineBytes := 1 << 30
-			if engineTarget {
-				// The prepared lane fails closed on unusually large source rows
-				// before Scanner can grow to its ordinary 1 GiB token limit.
-				maxInputLineBytes = 1 << 20
-			}
-			readBytes, compressedBytes, err := scanInputFile(path, maxInputLineBytes, func(raw []byte) error {
+			processLine := func(raw []byte, prevalidated bool, isValid bool) error {
 				select {
 				case <-ctx.Done():
 					return ctx.Err()
@@ -1066,7 +1073,10 @@ func loadData(collection *collections.Collection, backend *backenddb.DB, cfg run
 					return errStopScan
 				}
 				out.InputRows++
-				if !json.Valid(raw) {
+				if !prevalidated {
+					isValid = json.Valid(raw)
+				}
+				if !isValid {
 					if cfg.AllowErrors {
 						out.SkippedInvalidJSONRows++
 						return nil
@@ -1128,7 +1138,42 @@ func loadData(collection *collections.Collection, backend *backenddb.DB, cfg run
 					lastProgress = time.Now()
 				}
 				return nil
-			})
+			}
+			var readBytes, compressedBytes int64
+			var err error
+			if parallelChans != nil {
+				for chunk := range parallelChans[fileIdx] {
+					if chunk.err != nil {
+						err = chunk.err
+						break
+					}
+					if chunk.done {
+						readBytes = chunk.readB
+						compressedBytes = chunk.compB
+						continue
+					}
+					off := 0
+					for li, ln := range chunk.lens {
+						end := off + int(ln)
+						raw := chunk.slab[off:end:end]
+						off = end
+						if perr := processLine(raw, true, chunk.valid[li]); perr != nil {
+							if errors.Is(perr, errStopScan) {
+								break
+							}
+							err = perr
+							break
+						}
+					}
+					if err != nil || targetReached() {
+						break
+					}
+				}
+			} else {
+				readBytes, compressedBytes, err = scanInputFile(path, maxInputLineBytes, func(raw []byte) error {
+					return processLine(raw, false, false)
+				})
+			}
 			if err != nil {
 				return fmt.Errorf("read %s: %w", path, err)
 			}
