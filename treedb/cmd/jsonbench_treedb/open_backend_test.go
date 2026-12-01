@@ -27,7 +27,13 @@ func TestOpenBackendColumnStorePersistsFullCommandWALFormat(t *testing.T) {
 
 	cfg, ok, err := backenddb.LoadFormatConfig(filepath.Join(dir, "maindb"))
 	if err != nil {
-		t.Fatalf("LoadFormatConfig: %v", err)
+		t.Fatalf("LoadFormatConfig(maindb): %v", err)
+	}
+	if !ok {
+		cfg, ok, err = backenddb.LoadFormatConfig(dir)
+		if err != nil {
+			t.Fatalf("LoadFormatConfig(dir): %v", err)
+		}
 	}
 	if !ok {
 		t.Fatalf("format config not written")

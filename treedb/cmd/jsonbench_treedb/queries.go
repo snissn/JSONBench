@@ -22,9 +22,14 @@ var querySQL = map[string]string{
 	"qexpr": "WITH floor_unix_seconds(data.time_us) AS unix_seconds, positive_mod(unix_seconds, 86400) AS second_of_day SELECT sum(second_of_day * second_of_day) AS second_of_day_square_sum FROM bluesky",
 }
 
-var jsonBenchQueryNames = []string{"q1", "q2", "q3", "q4", "q4a", "q4b", "q5", "qexpr"}
+var jsonBenchQueryNames = []string{"q1", "q2", "q3", "q4", "q5", "qexpr"}
 
-func runQueries(collection *collections.Collection, cfg runConfig, rows int, queryReadyFiles *collections.QueryReadyColumnGenerationFiles) ([]queryRun, error) {
+type coldReopenFunc func() (*collections.Collection, time.Duration, error)
+
+func runQueries(collection *collections.Collection, cfg runConfig, rows int, queryReadyFiles *collections.QueryReadyColumnGenerationFiles, reopen coldReopenFunc) ([]queryRun, error) {
+	if cfg.QueryMode == queryModeSessionRounds {
+		return runQueriesSessionRounds(collection, cfg, rows, queryReadyFiles, reopen)
+	}
 	out := make([]queryRun, 0, len(cfg.Queries))
 	for _, name := range cfg.Queries {
 		var prepared *preparedColumnQuery
@@ -37,6 +42,15 @@ func runQueries(collection *collections.Collection, cfg runConfig, rows int, que
 			if err != nil {
 				return nil, fmt.Errorf("%s prepare: %w", name, err)
 			}
+		}
+		var coldReopenSec float64
+		if cfg.QueryMode == queryModeColdPerQuery && reopen != nil {
+			reopenedCol, reopenDur, err := reopen()
+			if err != nil {
+				return nil, fmt.Errorf("%s cold reopen: %w", name, err)
+			}
+			collection = reopenedCol
+			coldReopenSec = seconds(reopenDur)
 		}
 		var attempts []float64
 		var profiles []queryAttemptProfile
@@ -80,21 +94,24 @@ func runQueries(collection *collections.Collection, cfg runConfig, rows int, que
 				return nil, fmt.Errorf("%s close prepared query: %w", name, err)
 			}
 		}
-		best, median := bestMedian(attempts)
+		first, best, median, maxVal := summarizeAttempts(attempts)
 		out = append(out, queryRun{
-			Name:         name,
-			SQL:          querySQL[name],
-			QueryMode:    cfg.QueryMode,
-			MetadataMode: cfg.MetadataMode,
-			AttemptsSec:  attempts,
-			BestSec:      best,
-			MedianSec:    median,
-			RowsScanned:  final.RowsScanned,
-			ResultRows:   len(final.Rows),
-			ResultHash:   finalHash,
-			Preview:      previewRows(final.Rows, 5),
-			Diagnostics:  final.Diagnostics,
-			Profiles:     profiles,
+			Name:          name,
+			SQL:           querySQL[name],
+			QueryMode:     cfg.QueryMode,
+			MetadataMode:  cfg.MetadataMode,
+			AttemptsSec:   attempts,
+			FirstSec:      first,
+			BestSec:       best,
+			MedianSec:     median,
+			MaxSec:        maxVal,
+			ColdReopenSec: coldReopenSec,
+			RowsScanned:   final.RowsScanned,
+			ResultRows:    len(final.Rows),
+			ResultHash:    finalHash,
+			Preview:       previewRows(final.Rows, 5),
+			Diagnostics:   final.Diagnostics,
+			Profiles:      profiles,
 		})
 	}
 	return out, nil
@@ -556,18 +573,92 @@ func cloneQueryRow(row queryRow) queryRow {
 	return out
 }
 
-func bestMedian(values []float64) (float64, float64) {
-	if len(values) == 0 {
-		return 0, 0
+func runQueriesSessionRounds(collection *collections.Collection, cfg runConfig, rows int, queryReadyFiles *collections.QueryReadyColumnGenerationFiles, reopen coldReopenFunc) ([]queryRun, error) {
+	n := len(cfg.Queries)
+	attemptsByQ := make([][]float64, n)
+	profilesByQ := make([][]queryAttemptProfile, n)
+	finals := make([]queryComputation, n)
+	hashes := make([]string, n)
+	reopenTotals := make([]float64, n)
+	for round := 0; round < cfg.Tries; round++ {
+		if round > 0 && reopen != nil {
+			reopenedCol, reopenDur, err := reopen()
+			if err != nil {
+				return nil, fmt.Errorf("session round %d reopen: %w", round+1, err)
+			}
+			collection = reopenedCol
+			_ = reopenDur
+		}
+		for qi, name := range cfg.Queries {
+			attempt := round + 1
+			profile, err := startQueryAttemptProfile(cfg.QueryProfileDir, name, attempt)
+			if err != nil {
+				return nil, fmt.Errorf("%s round %d profile: %w", name, attempt, err)
+			}
+			computed, hash, elapsed, err := runTimedQueryAttempt(collection, cfg, name, rows, nil, 0, queryReadyFiles)
+			if profile != nil {
+				attemptProfile, profileErr := profile.Stop(cfg.QueryProfileDir, name, attempt)
+				if attemptProfile.Attempt != 0 {
+					profilesByQ[qi] = append(profilesByQ[qi], attemptProfile)
+				}
+				if profileErr != nil {
+					err = errors.Join(err, profileErr)
+				}
+			}
+			if err != nil {
+				return nil, fmt.Errorf("%s round %d: %w", name, attempt, err)
+			}
+			attemptsByQ[qi] = append(attemptsByQ[qi], seconds(elapsed))
+			finals[qi] = computed
+			hashes[qi] = hash
+		}
 	}
+	out := make([]queryRun, 0, n)
+	for qi, name := range cfg.Queries {
+		first, best, median, maxVal := summarizeAttempts(attemptsByQ[qi])
+		out = append(out, queryRun{
+			Name:          name,
+			SQL:           querySQL[name],
+			QueryMode:     cfg.QueryMode,
+			MetadataMode:  cfg.MetadataMode,
+			AttemptsSec:   attemptsByQ[qi],
+			FirstSec:      first,
+			BestSec:       best,
+			MedianSec:     median,
+			MaxSec:        maxVal,
+			ColdReopenSec: reopenTotals[qi],
+			RowsScanned:   finals[qi].RowsScanned,
+			ResultRows:    len(finals[qi].Rows),
+			ResultHash:    hashes[qi],
+			Preview:       previewRows(finals[qi].Rows, 5),
+			Diagnostics:   finals[qi].Diagnostics,
+			Profiles:      profilesByQ[qi],
+		})
+	}
+	return out, nil
+}
+
+func summarizeAttempts(values []float64) (first, best, median, maxVal float64) {
+	if len(values) == 0 {
+		return 0, 0, 0, 0
+	}
+	first = values[0]
 	sorted := append([]float64(nil), values...)
 	sort.Float64s(sorted)
-	best := sorted[0]
+	best = sorted[0]
+	maxVal = sorted[len(sorted)-1]
 	mid := len(sorted) / 2
 	if len(sorted)%2 == 1 {
-		return best, sorted[mid]
+		median = sorted[mid]
+	} else {
+		median = (sorted[mid-1] + sorted[mid]) / 2
 	}
-	return best, (sorted[mid-1] + sorted[mid]) / 2
+	return first, best, median, maxVal
+}
+
+func bestMedian(values []float64) (float64, float64) {
+	_, best, median, _ := summarizeAttempts(values)
+	return best, median
 }
 
 func rowsJSON(rows []queryRow) []byte {

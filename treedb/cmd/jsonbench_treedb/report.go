@@ -63,8 +63,13 @@ type reportRow struct {
 	TypedColumnOwner                                              string    `json:"typed_column_owner,omitempty"`
 	ReconstructionStatus                                          string    `json:"reconstruction_status,omitempty"`
 	Query                                                         string    `json:"query"`
+	FirstSec                                                      float64   `json:"first_seconds,omitempty"`
 	BestSec                                                       float64   `json:"best_seconds"`
 	MedianSec                                                     float64   `json:"median_seconds"`
+	MaxSec                                                        float64   `json:"max_seconds,omitempty"`
+	ColdReopenSec                                                 float64   `json:"cold_reopen_seconds,omitempty"`
+	QueryReadyPrepareSec                                          float64   `json:"query_ready_prepare_seconds,omitempty"`
+	IngestToQueryReadySec                                         float64   `json:"ingest_to_query_ready_seconds,omitempty"`
 	AttemptsSec                                                   []float64 `json:"attempts_seconds"`
 	RowsScanned                                                   int       `json:"rows_scanned,omitempty"`
 	TypedCellsVisited                                             *int      `json:"typed_cells_visited,omitempty"`
@@ -571,8 +576,13 @@ func collectTreeDBRows(dir string) ([]reportRow, error) {
 				TypedColumnOwner:                              result.TypedColumnOwner,
 				ReconstructionStatus:                          reportRowReconstructionStatus(result),
 				Query:                                         q.Name,
+				FirstSec:                                      q.FirstSec,
 				BestSec:                                       q.BestSec,
 				MedianSec:                                     q.MedianSec,
+				MaxSec:                                        q.MaxSec,
+				ColdReopenSec:                                 q.ColdReopenSec,
+				QueryReadyPrepareSec:                          result.QueryReadyPrepareSec,
+				IngestToQueryReadySec:                         result.IngestToQueryReadySec,
 				AttemptsSec:                                   q.AttemptsSec,
 				RowsScanned:                                   rowsScanned,
 				RowsMatched:                                   diagnostics.RowsMatched,
