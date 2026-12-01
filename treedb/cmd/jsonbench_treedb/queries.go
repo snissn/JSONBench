@@ -587,7 +587,7 @@ func runQueriesSessionRounds(collection *collections.Collection, cfg runConfig, 
 				return nil, fmt.Errorf("session round %d reopen: %w", round+1, err)
 			}
 			collection = reopenedCol
-			reopenTotals[0] += seconds(reopenDur)
+			_ = reopenDur
 		}
 		for qi, name := range cfg.Queries {
 			attempt := round + 1

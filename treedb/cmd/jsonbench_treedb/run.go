@@ -307,7 +307,7 @@ func parseRunFlags(args []string) (runConfig, error) {
 	fs.IntVar(&cfg.MaxFiles, "max-files", 0, "Maximum input files to read; defaults from -scale")
 	fs.StringVar(&cfg.Format, "format", cfg.Format, "TreeDB collection format: json or template-v1")
 	fs.StringVar(&cfg.StorageLayout, "storage-layout", cfg.StorageLayout, "TreeDB storage layout: row, column-store, column-store-prepared, or column-store-prepared-metadata")
-	fs.StringVar(&cfg.QueryMode, "query-mode", cfg.QueryMode, "Query timing mode: one_shot_end_to_end, first_touch_after_open, or hot_prepared_run")
+	fs.StringVar(&cfg.QueryMode, "query-mode", cfg.QueryMode, "Query timing mode: one_shot_end_to_end, first_touch_after_open, cold_per_query (requires -tries 1), session_rounds, or hot_prepared_run")
 	fs.StringVar(&cfg.MetadataMode, "metadata-mode", cfg.MetadataMode, "Column-store metadata mode: auto_aggregate_metadata or no_aggregate_metadata")
 	fs.StringVar(&cfg.RetainedPayloadEncoding, "column-store-retained-payload-encoding", os.Getenv(envColumnStoreRetainedPayloadEncoding), "Retained-payload encoding override for full-data column-store non-column retained payloads (default/template-v1,json,semantic-stream-v1). Can also be set with "+envColumnStoreRetainedPayloadEncoding)
 	fs.StringVar(&cfg.Projection, "projection", cfg.Projection, "Projection: full, minimal, q1, q2, q3, q4, q4a, q4b, q5, qexpr")
@@ -1120,7 +1120,7 @@ func loadData(collection *collections.Collection, backend *backenddb.DB, cfg run
 		if engineTarget {
 			maxInputLineBytes = 1 << 20
 		}
-		if cfg.LoadReaders > 1 && len(files) > 1 {
+		if cfg.LoadReaders > 1 && len(files) > 1 && !(engineTarget && cfg.EnginePrepareMaxBytes > 0) {
 			parallelChans, stopParallel = startParallelFileReaders(ctx, files, maxInputLineBytes, cfg.LoadReaders)
 			defer stopParallel()
 		}
@@ -1338,6 +1338,7 @@ func loadData(collection *collections.Collection, backend *backenddb.DB, cfg run
 		pendingSeals = nil
 		drainElapsed := time.Since(drainStart)
 		engineCommitElapsed += drainElapsed
+		out.InsertSec += seconds(drainElapsed)
 	}
 	// Pipeline work excludes only channel-send wait. Reservation admission and
 	// the depth-zero credit handoff also leave the producer idle; remove those

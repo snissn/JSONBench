@@ -638,7 +638,7 @@ print(f"- ClickHouse result JSON: `{os.environ['CLICKHOUSE_RESULT']}`")
 print()
 print("## Full-data storage headline")
 print()
-print("| system/layout | query | best | loaded rows/s | scanned rows | storage | typed part | WAL | load | TreeDB vs ClickHouse |")
+print("| system/layout | query | 1st / med | loaded rows/s | scanned rows | storage | typed part | WAL | load | TreeDB vs ClickHouse |")
 print("|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|")
 def ch_attempt_or_none(qname):
     qidx = clickhouse_query_index[qname]
@@ -786,7 +786,15 @@ if [[ -z "$TREEDB_RESULT" ]]; then
   TREEDB_RESULT="$TREE_OUT/report.json"
 fi
 if [[ -z "$CLICKHOUSE_RESULT" ]]; then
-  CLICKHOUSE_RESULT="$CLICKHOUSE_OUT/result.json"
+  if [[ -f "$CLICKHOUSE_OUT/result.json" ]]; then
+    CLICKHOUSE_RESULT="$CLICKHOUSE_OUT/result.json"
+  elif [[ "$ROWS" == "1000000" && -f "$PROJECT_DIR/clickhouse/results/m6i.8xlarge_bluesky_1m.json" ]]; then
+    CLICKHOUSE_RESULT="$PROJECT_DIR/clickhouse/results/m6i.8xlarge_bluesky_1m.json"
+  elif [[ "$ROWS" == "10000000" && -f "$PROJECT_DIR/clickhouse/results/m6i.8xlarge_bluesky_10m.json" ]]; then
+    CLICKHOUSE_RESULT="$PROJECT_DIR/clickhouse/results/m6i.8xlarge_bluesky_10m.json"
+  else
+    CLICKHOUSE_RESULT="$CLICKHOUSE_OUT/result.json"
+  fi
 fi
 if [[ ! -f "$TREEDB_RESULT" ]]; then
   echo "missing TreeDB result: $TREEDB_RESULT; run with RUN_TREEDB=1 or pass TREEDB_RESULT" >&2

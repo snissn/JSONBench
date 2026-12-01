@@ -73,7 +73,8 @@ func startParallelFileReaders(ctx context.Context, files []string, maxInputLineB
 					slab = append(slab, raw...)
 					lens = append(lens, uint32(len(raw)))
 					valid = append(valid, ok)
-					if len(lens) >= chunkLines {
+					const maxChunkBytes = 2 << 20
+					if len(lens) >= chunkLines || len(slab) >= maxChunkBytes {
 						if !flush() {
 							return errStopScan
 						}
@@ -81,6 +82,9 @@ func startParallelFileReaders(ctx context.Context, files []string, maxInputLineB
 					return nil
 				})
 				if err != nil {
+					if !flush() {
+						return
+					}
 					select {
 					case chans[idx] <- parsedLineChunk{err: err}:
 					case <-subCtx.Done():

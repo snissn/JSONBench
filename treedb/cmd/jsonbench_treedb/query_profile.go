@@ -3,11 +3,13 @@ package main
 import (
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"runtime"
 	"runtime/pprof"
 	"strings"
+	"sync"
 )
 
 type queryAttemptProfile struct {
@@ -30,9 +32,37 @@ type activeQueryProfile struct {
 	cpuFile        *os.File
 }
 
+type profileErrWriter struct {
+	mu  sync.Mutex
+	w   io.Writer
+	err error
+}
+
+func (p *profileErrWriter) Write(b []byte) (int, error) {
+	n, err := p.w.Write(b)
+	if err != nil {
+		p.mu.Lock()
+		if p.err == nil {
+			p.err = err
+		}
+		p.mu.Unlock()
+	}
+	return n, err
+}
+
+func (p *profileErrWriter) Err() error {
+	if p == nil {
+		return nil
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.err
+}
+
 type activePhaseProfile struct {
-	files   phaseProfileFiles
-	cpuFile *os.File
+	files     phaseProfileFiles
+	cpuFile   *os.File
+	cpuWriter *profileErrWriter
 }
 
 func writeNamedProfile(path, profileName string) error {
@@ -67,7 +97,8 @@ func startPhaseProfile(dir, phase string) (*activePhaseProfile, error) {
 	if err != nil {
 		return nil, fmt.Errorf("create %s cpu profile: %w", phase, err)
 	}
-	if err := pprof.StartCPUProfile(cpuFile); err != nil {
+	cpuWriter := &profileErrWriter{w: cpuFile}
+	if err := pprof.StartCPUProfile(cpuWriter); err != nil {
 		_ = cpuFile.Close()
 		_ = os.Remove(cpuPath)
 		return nil, fmt.Errorf("start %s cpu profile: %w", phase, err)
@@ -78,7 +109,8 @@ func startPhaseProfile(dir, phase string) (*activePhaseProfile, error) {
 			CPUProfile:          cpuPath,
 			AllocsBeforeProfile: beforePath,
 		},
-		cpuFile: cpuFile,
+		cpuFile:   cpuFile,
+		cpuWriter: cpuWriter,
 	}, nil
 }
 
@@ -88,6 +120,10 @@ func (p *activePhaseProfile) Stop(dir, phase string) (phaseProfileFiles, error) 
 	}
 	pprof.StopCPUProfile()
 	var errs []error
+	if writeErr := p.cpuWriter.Err(); writeErr != nil {
+		p.files.CPUProfile = ""
+		errs = append(errs, fmt.Errorf("write %s cpu profile: %w", phase, writeErr))
+	}
 	if err := p.cpuFile.Close(); err != nil {
 		errs = append(errs, fmt.Errorf("close %s cpu profile: %w", phase, err))
 	}
