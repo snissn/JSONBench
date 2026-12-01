@@ -10,8 +10,7 @@ import (
 )
 
 func runColumnPhysicalQuery(collection *collections.Collection, files *collections.QueryReadyColumnGenerationFiles, request collections.ColumnPhysicalQueryRequest) (collections.ColumnPhysicalQueryResult, error) {
-	if files != nil {
-		request.AggregateMetadataName = ""
+	if files != nil && request.AggregateMetadataName == "" {
 		return collection.RunQueryReadyColumnPhysicalQuery(*files, request)
 	}
 	return collection.RunColumnPhysicalQuery(request)
@@ -153,7 +152,6 @@ func prepareColumnQueryIfNeeded(collection *collections.Collection, cfg runConfi
 		if files == nil {
 			return nil, errors.New("query-ready generation files are not initialized")
 		}
-		req.AggregateMetadataName = ""
 		return collection.PrepareQueryReadyColumnPhysicalQuery(*files, req)
 	}
 	if files != nil {
@@ -174,11 +172,13 @@ func prepareColumnQueryIfNeeded(collection *collections.Collection, cfg runConfi
 		default:
 			return nil, nil
 		}
-		runner, err := prepareQueryReady(request)
-		if err != nil {
-			return nil, err
+		if request.AggregateMetadataName == "" {
+			runner, err := prepareQueryReady(request)
+			if err != nil {
+				return nil, err
+			}
+			return &preparedColumnQuery{name: name, queryReady: runner}, nil
 		}
-		return &preparedColumnQuery{name: name, queryReady: runner}, nil
 	}
 	preparedPhysical := func(physicalName string, runner *collections.ColumnPhysicalQueryRunner) *preparedColumnQuery {
 		prepared := &preparedColumnQuery{name: name, count: runner}
