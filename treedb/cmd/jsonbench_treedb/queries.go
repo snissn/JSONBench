@@ -229,6 +229,10 @@ func runQueryOnce(collection *collections.Collection, cfg runConfig, name string
 }
 
 func runQ1(collection *collections.Collection, cfg runConfig, rows int) (queryComputation, error) {
+	return runRowQ1(collection, cfg, rows)
+}
+
+func runQ1Legacy(collection *collections.Collection, cfg runConfig, rows int) (queryComputation, error) {
 	counts := make(map[string]int64)
 	scanned, err := scanCollectionJSON(collection, rows, func(raw []byte) error {
 		event := jsonString(raw, cfg.Projection, "event")
@@ -260,6 +264,10 @@ func runQ1(collection *collections.Collection, cfg runConfig, rows int) (queryCo
 }
 
 func runQ2(collection *collections.Collection, cfg runConfig, rows int) (queryComputation, error) {
+	return runRowQ2(collection, cfg, rows)
+}
+
+func runQ2Legacy(collection *collections.Collection, cfg runConfig, rows int) (queryComputation, error) {
 	type aggregate struct {
 		count int64
 		users map[string]struct{}
@@ -306,6 +314,10 @@ func runQ2(collection *collections.Collection, cfg runConfig, rows int) (queryCo
 }
 
 func runQ3(collection *collections.Collection, cfg runConfig, rows int) (queryComputation, error) {
+	return runRowQ3(collection, cfg, rows)
+}
+
+func runQ3Legacy(collection *collections.Collection, cfg runConfig, rows int) (queryComputation, error) {
 	type key struct {
 		event string
 		hour  int
@@ -355,6 +367,10 @@ func runQ3(collection *collections.Collection, cfg runConfig, rows int) (queryCo
 }
 
 func runQ4(collection *collections.Collection, cfg runConfig, rows int) (queryComputation, error) {
+	return runRowQ4(collection, cfg, rows)
+}
+
+func runQ4Legacy(collection *collections.Collection, cfg runConfig, rows int) (queryComputation, error) {
 	first := make(map[string]int64)
 	matched := 0
 	scanned, err := scanCollectionJSON(collection, rows, func(raw []byte) error {
@@ -397,6 +413,10 @@ func runQ4(collection *collections.Collection, cfg runConfig, rows int) (queryCo
 }
 
 func runQ5(collection *collections.Collection, cfg runConfig, rows int) (queryComputation, error) {
+	return runRowQ5(collection, cfg, rows)
+}
+
+func runQ5Legacy(collection *collections.Collection, cfg runConfig, rows int) (queryComputation, error) {
 	type span struct {
 		min int64
 		max int64
@@ -452,6 +472,10 @@ func runQ5(collection *collections.Collection, cfg runConfig, rows int) (queryCo
 }
 
 func runQExpr(collection *collections.Collection, cfg runConfig, rows int) (queryComputation, error) {
+	return runRowQExpr(collection, cfg, rows)
+}
+
+func runQExprLegacy(collection *collections.Collection, cfg runConfig, rows int) (queryComputation, error) {
 	var sum int64
 	scanned, err := scanCollectionJSON(collection, rows, func(raw []byte) error {
 		sum += secondOfDaySquareFromUnixMicros(jsonTimeUS(raw, cfg.Projection))
