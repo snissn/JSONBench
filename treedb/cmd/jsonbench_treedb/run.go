@@ -899,6 +899,8 @@ func loadData(collection *collections.Collection, backend *backenddb.DB, cfg run
 	var flushElapsed time.Duration
 	var checkpointElapsed time.Duration
 	var enginePrepareElapsed, engineCommitElapsed, engineOverlapElapsed time.Duration
+	const maxPendingPreparedSeals = 16
+	var pendingSeals []collections.PreparedInsertSealReceipt
 	var previousCommitStart, previousCommitEnd time.Time
 	var enginePrepared, engineCommitted int
 	var engineAbandoned atomic.Int64
@@ -1267,10 +1269,20 @@ func loadData(collection *collections.Collection, backend *backenddb.DB, cfg run
 			start := time.Now()
 			var commitErr error
 			if prepared != nil {
-				_, commitErr = prepared.Commit()
+				var sealReceipt collections.PreparedInsertSealReceipt
+				_, sealReceipt, commitErr = prepared.CommitWithSealReceipt()
 				releasePrepared(prepared)
 				if commitErr == nil {
 					engineCommitted++
+					if sealReceipt.Valid() {
+						pendingSeals = append(pendingSeals, sealReceipt)
+						if len(pendingSeals) >= maxPendingPreparedSeals {
+							if waitErr := pendingSeals[0].Wait(context.Background()); waitErr != nil {
+								commitErr = waitErr
+							}
+							pendingSeals = pendingSeals[1:]
+						}
+					}
 				}
 			} else {
 				_, commitErr = collection.InsertBatch(batch.ids, batch.docs)
@@ -1298,6 +1310,17 @@ func loadData(collection *collections.Collection, backend *backenddb.DB, cfg run
 			}
 		},
 	)
+	if len(pendingSeals) > 0 {
+		drainStart := time.Now()
+		for _, sealReceipt := range pendingSeals {
+			if waitErr := sealReceipt.Wait(context.Background()); waitErr != nil && err == nil {
+				err = waitErr
+			}
+		}
+		pendingSeals = nil
+		drainElapsed := time.Since(drainStart)
+		engineCommitElapsed += drainElapsed
+	}
 	// Pipeline work excludes only channel-send wait. Reservation admission and
 	// the depth-zero credit handoff also leave the producer idle; remove those
 	// waits before reporting work or overlap. Depth-one preparation is producer
