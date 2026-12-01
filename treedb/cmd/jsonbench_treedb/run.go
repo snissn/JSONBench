@@ -688,7 +688,7 @@ func validateQueryModeAttempts(queryMode string, tries int) error {
 	return nil
 }
 
-func compactLoadedData(ctx context.Context, collection *collections.Collection, _ *backenddb.DB, cfg runConfig, rows int) (compactionResult, error) {
+func compactLoadedData(ctx context.Context, collection *collections.Collection, backend *backenddb.DB, cfg runConfig, rows int) (compactionResult, error) {
 	out := compactionResult{Enabled: true}
 	wallStart := time.Now()
 
@@ -698,12 +698,53 @@ func compactLoadedData(ctx context.Context, collection *collections.Collection, 
 	}
 	out.StorageBefore = storageBefore
 
+	var supersededRefs []collections.ColumnAssetRef
+	if isColumnStoreLayout(cfg.StorageLayout) {
+		mergeStats, err := collection.ColumnStoreCompact(ctx, collections.ColumnStoreCompactOptions{
+			MergeInsertOnlyParts:   true,
+			TargetMergedPartRows:   collections.DefaultTargetMergedPartRows,
+			TypedColumnCompression: collections.ColumnStoreTypedColumnCompressionZSTD,
+		})
+		if err != nil {
+			return out, fmt.Errorf("column store insert-only part merge: %w", err)
+		}
+		if mergeStats.Compacted && len(mergeStats.SupersededRefs) > 0 {
+			rwStats, err := collection.ColumnAssetRewrite(ctx, collections.ColumnAssetRewriteOptions{
+				CandidateRefs: mergeStats.SupersededRefs,
+			})
+			if err != nil {
+				return out, fmt.Errorf("column asset rewrite after merge: %w", err)
+			}
+			supersededRefs = append(supersededRefs, mergeStats.SupersededRefs...)
+			supersededRefs = append(supersededRefs, rwStats.SupersededRefs...)
+			if backend != nil {
+				if err := backend.Checkpoint(); err != nil {
+					return out, fmt.Errorf("checkpoint after column asset rewrite: %w", err)
+				}
+			}
+		}
+	}
+
 	stats, err := collection.CompactStorage(ctx, collections.CompactStorageOptions{
 		SyncEachPhase:            true,
 		ValueLogRewriteBatchSize: cfg.CompactBatchSize,
 	})
 	if err != nil {
 		return out, fmt.Errorf("compact storage: %w", err)
+	}
+	if !stats.Storage.FullyCompacted {
+		if backend != nil {
+			if err := backend.Checkpoint(); err != nil {
+				return out, fmt.Errorf("checkpoint before second compact storage pass: %w", err)
+			}
+		}
+		stats, err = collection.CompactStorage(ctx, collections.CompactStorageOptions{
+			SyncEachPhase:            true,
+			ValueLogRewriteBatchSize: cfg.CompactBatchSize,
+		})
+		if err != nil {
+			return out, fmt.Errorf("compact storage second pass: %w", err)
+		}
 	}
 	if !stats.Storage.FullyCompacted {
 		return out, fmt.Errorf("compact storage left remaining debt: %+v", stats.Storage.RemainingDebt)
@@ -715,6 +756,17 @@ func compactLoadedData(ctx context.Context, collection *collections.Collection, 
 	out.ValueLogRewriteStats = stats.Storage.ValueLogRewrite
 	out.ValueLogGCStats = stats.Storage.ValueLogGC
 	out.LeafGenerationGCStats = stats.Storage.LeafGenerationGC
+
+	if len(supersededRefs) > 0 {
+		if err := collection.AdvanceColumnAssetDurableFallback(ctx); err != nil {
+			return out, fmt.Errorf("advance column asset durable fallback: %w", err)
+		}
+		if _, err := collection.ColumnAssetGC(ctx, collections.ColumnAssetGCOptions{
+			CandidateRefs: supersededRefs,
+		}); err != nil {
+			return out, fmt.Errorf("column asset gc after compaction: %w", err)
+		}
+	}
 
 	storageAfter, err := collectTreeDBStorageUsage(ctx, cfg.DBDir, collection, cfg, rows, "post_maintenance")
 	if err != nil {
