@@ -7,9 +7,11 @@ import (
 	"runtime"
 	"sort"
 	"strconv"
+	"sync"
 	"time"
 
 	"github.com/snissn/gomap/TreeDB/collections"
+	"github.com/tidwall/gjson"
 )
 
 var (
@@ -67,26 +69,62 @@ func rowProjectionPath(projection, logical string) string {
 	}
 }
 
-func projectedScalarBytes(s collections.ProjectedScalar, scratch []byte) []byte {
+type rowFallbackMaterializer struct {
+	mu  sync.Mutex
+	mat *collections.StoredDocumentJSONMaterializer
+}
+
+func newRowFallbackMaterializer(collection *collections.Collection) (*rowFallbackMaterializer, error) {
+	mat, err := collection.NewStoredDocumentJSONMaterializer()
+	if err != nil {
+		return nil, err
+	}
+	return &rowFallbackMaterializer{mat: mat}, nil
+}
+
+func (f *rowFallbackMaterializer) Close() error {
+	if f == nil || f.mat == nil {
+		return nil
+	}
+	return f.mat.Close()
+}
+
+func (f *rowFallbackMaterializer) extractOtherField(doc []byte, path string) ([]byte, error) {
+	if f == nil || f.mat == nil {
+		return nil, nil
+	}
+	if f.mat.DocumentFormat() == collections.DocumentFormatJSON {
+		return []byte(gjson.GetBytes(doc, path).String()), nil
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	raw, err := f.mat.StoredDocumentJSON(doc)
+	if err != nil {
+		return nil, err
+	}
+	return []byte(gjson.GetBytes(raw, path).String()), nil
+}
+
+func projectedScalarBytes(s collections.ProjectedScalar, scratch []byte, doc []byte, path string, fallback *rowFallbackMaterializer) ([]byte, error) {
 	switch s.Kind {
 	case collections.ProjectedScalarString:
-		return s.Bytes
+		return s.Bytes, nil
 	case collections.ProjectedScalarMissing, collections.ProjectedScalarNull:
-		return nil
+		return nil, nil
 	case collections.ProjectedScalarBool:
 		if s.Bool {
-			return rowBytesTrue
+			return rowBytesTrue, nil
 		}
-		return rowBytesFalse
+		return rowBytesFalse, nil
 	case collections.ProjectedScalarInt64:
-		return strconv.AppendInt(scratch[:0], s.Int64, 10)
+		return strconv.AppendInt(scratch[:0], s.Int64, 10), nil
 	case collections.ProjectedScalarFloat64:
 		// Match gjson.Result.String() which formats non-integer JSON numbers with 'f'.
-		return strconv.AppendFloat(scratch[:0], s.Float64, 'f', -1, 64)
+		return strconv.AppendFloat(scratch[:0], s.Float64, 'f', -1, 64), nil
 	case collections.ProjectedScalarOther:
-		return s.Bytes
+		return fallback.extractOtherField(doc, path)
 	default:
-		return nil
+		return nil, nil
 	}
 }
 
@@ -118,9 +156,15 @@ func utcHourFromUnixMicros(timeUS int64) int {
 }
 
 func runRowQ1(collection *collections.Collection, cfg runConfig, _ int) (queryComputation, error) {
-	paths := []string{rowProjectionPath(cfg.Projection, "event")}
+	eventPath := rowProjectionPath(cfg.Projection, "event")
+	paths := []string{eventPath}
 	baseProj, err := collection.NewRowFieldProjector(paths, collections.RowFieldProjectorOptions{})
 	if err != nil {
+		return queryComputation{}, err
+	}
+	fallback, err := newRowFallbackMaterializer(collection)
+	if err != nil {
+		_ = baseProj.Close()
 		return queryComputation{}, err
 	}
 
@@ -168,7 +212,10 @@ func runRowQ1(collection *collections.Collection, cfg runConfig, _ int) (queryCo
 				if !matched {
 					continue
 				}
-				b := projectedScalarBytes(scalars[0], scratch[:0])
+				b, err := projectedScalarBytes(scalars[0], scratch[:0], rec.Document, eventPath, fallback)
+				if err != nil {
+					return err
+				}
 				if cell, ok := counts[string(b)]; ok {
 					cell.n++
 				} else {
@@ -180,6 +227,9 @@ func runRowQ1(collection *collections.Collection, cfg runConfig, _ int) (queryCo
 		},
 	)
 	if closeErr := baseProj.Close(); closeErr != nil {
+		scanErr = errors.Join(scanErr, closeErr)
+	}
+	if closeErr := fallback.Close(); closeErr != nil {
 		scanErr = errors.Join(scanErr, closeErr)
 	}
 	if scanErr != nil {
@@ -217,14 +267,21 @@ func runRowQ1(collection *collections.Collection, cfg runConfig, _ int) (queryCo
 }
 
 func runRowQ2(collection *collections.Collection, cfg runConfig, _ int) (queryComputation, error) {
+	eventPath := rowProjectionPath(cfg.Projection, "event")
+	didPath := rowProjectionPath(cfg.Projection, "did")
 	paths := []string{
 		rowProjectionPath(cfg.Projection, "kind"),
 		rowProjectionPath(cfg.Projection, "operation"),
-		rowProjectionPath(cfg.Projection, "event"),
-		rowProjectionPath(cfg.Projection, "did"),
+		eventPath,
+		didPath,
 	}
 	baseProj, err := collection.NewRowFieldProjector(paths, collections.RowFieldProjectorOptions{})
 	if err != nil {
+		return queryComputation{}, err
+	}
+	fallback, err := newRowFallbackMaterializer(collection)
+	if err != nil {
+		_ = baseProj.Close()
 		return queryComputation{}, err
 	}
 
@@ -279,14 +336,20 @@ func runRowQ2(collection *collections.Collection, cfg runConfig, _ int) (queryCo
 					continue
 				}
 				st.matched++
-				eventBytes := projectedScalarBytes(scalars[2], eventScratch[:0])
+				eventBytes, err := projectedScalarBytes(scalars[2], eventScratch[:0], rec.Document, eventPath, fallback)
+				if err != nil {
+					return err
+				}
 				agg := counts[string(eventBytes)]
 				if agg == nil {
 					agg = &aggregate{users: make(map[string]struct{}, 64)}
 					counts[string(eventBytes)] = agg
 				}
 				agg.count++
-				didBytes := projectedScalarBytes(scalars[3], didScratch[:0])
+				didBytes, err := projectedScalarBytes(scalars[3], didScratch[:0], rec.Document, didPath, fallback)
+				if err != nil {
+					return err
+				}
 				if _, exists := agg.users[string(didBytes)]; !exists {
 					agg.users[string(didBytes)] = struct{}{}
 				}
@@ -296,6 +359,9 @@ func runRowQ2(collection *collections.Collection, cfg runConfig, _ int) (queryCo
 		},
 	)
 	if closeErr := baseProj.Close(); closeErr != nil {
+		scanErr = errors.Join(scanErr, closeErr)
+	}
+	if closeErr := fallback.Close(); closeErr != nil {
 		scanErr = errors.Join(scanErr, closeErr)
 	}
 	if scanErr != nil {
@@ -482,15 +548,21 @@ func rowPostProjectorOptions(projection string) collections.RowFieldProjectorOpt
 }
 
 func runRowQ4(collection *collections.Collection, cfg runConfig, _ int) (queryComputation, error) {
+	didPath := rowProjectionPath(cfg.Projection, "did")
 	paths := []string{
 		rowProjectionPath(cfg.Projection, "kind"),
 		rowProjectionPath(cfg.Projection, "operation"),
 		rowProjectionPath(cfg.Projection, "event"),
-		rowProjectionPath(cfg.Projection, "did"),
+		didPath,
 		rowProjectionPath(cfg.Projection, "time_us"),
 	}
 	baseProj, err := collection.NewRowFieldProjector(paths, rowPostProjectorOptions(cfg.Projection))
 	if err != nil {
+		return queryComputation{}, err
+	}
+	fallback, err := newRowFallbackMaterializer(collection)
+	if err != nil {
+		_ = baseProj.Close()
 		return queryComputation{}, err
 	}
 
@@ -545,7 +617,10 @@ func runRowQ4(collection *collections.Collection, cfg runConfig, _ int) (queryCo
 					continue
 				}
 				st.matched++
-				didBytes := projectedScalarBytes(scalars[3], didScratch[:0])
+				didBytes, err := projectedScalarBytes(scalars[3], didScratch[:0], rec.Document, didPath, fallback)
+				if err != nil {
+					return err
+				}
 				ts := projectedScalarInt64(scalars[4])
 				if cell, ok := first[string(didBytes)]; ok {
 					if ts < cell.ts {
@@ -560,6 +635,9 @@ func runRowQ4(collection *collections.Collection, cfg runConfig, _ int) (queryCo
 		},
 	)
 	if closeErr := baseProj.Close(); closeErr != nil {
+		scanErr = errors.Join(scanErr, closeErr)
+	}
+	if closeErr := fallback.Close(); closeErr != nil {
 		scanErr = errors.Join(scanErr, closeErr)
 	}
 	if scanErr != nil {
@@ -622,15 +700,21 @@ func runRowQ4(collection *collections.Collection, cfg runConfig, _ int) (queryCo
 }
 
 func runRowQ5(collection *collections.Collection, cfg runConfig, _ int) (queryComputation, error) {
+	didPath := rowProjectionPath(cfg.Projection, "did")
 	paths := []string{
 		rowProjectionPath(cfg.Projection, "kind"),
 		rowProjectionPath(cfg.Projection, "operation"),
 		rowProjectionPath(cfg.Projection, "event"),
-		rowProjectionPath(cfg.Projection, "did"),
+		didPath,
 		rowProjectionPath(cfg.Projection, "time_us"),
 	}
 	baseProj, err := collection.NewRowFieldProjector(paths, rowPostProjectorOptions(cfg.Projection))
 	if err != nil {
+		return queryComputation{}, err
+	}
+	fallback, err := newRowFallbackMaterializer(collection)
+	if err != nil {
+		_ = baseProj.Close()
 		return queryComputation{}, err
 	}
 
@@ -686,7 +770,10 @@ func runRowQ5(collection *collections.Collection, cfg runConfig, _ int) (queryCo
 					continue
 				}
 				st.matched++
-				didBytes := projectedScalarBytes(scalars[3], didScratch[:0])
+				didBytes, err := projectedScalarBytes(scalars[3], didScratch[:0], rec.Document, didPath, fallback)
+				if err != nil {
+					return err
+				}
 				ts := projectedScalarInt64(scalars[4])
 				if cell, ok := spans[string(didBytes)]; ok {
 					if ts < cell.min {
@@ -704,6 +791,9 @@ func runRowQ5(collection *collections.Collection, cfg runConfig, _ int) (queryCo
 		},
 	)
 	if closeErr := baseProj.Close(); closeErr != nil {
+		scanErr = errors.Join(scanErr, closeErr)
+	}
+	if closeErr := fallback.Close(); closeErr != nil {
 		scanErr = errors.Join(scanErr, closeErr)
 	}
 	if scanErr != nil {

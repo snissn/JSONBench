@@ -178,6 +178,8 @@ func syntheticRowDocs(projection string) [][]byte {
 			[]byte(`{"did":"1234567.5","time_us":1725500005000000,"kind":"commit","commit":{"operation":"create","collection":"1234567.5"}}`),
 			[]byte(`{"did":1234567.5,"time_us":1725500006000000,"kind":"commit","commit":{"operation":"create","collection":"app.bsky.feed.post"}}`),
 			[]byte(`{"did":"1234567.5","time_us":1725500009000000,"kind":"commit","commit":{"operation":"create","collection":"app.bsky.feed.post"}}`),
+			[]byte(`{"did":[],"time_us":1725500010000000,"kind":"commit","commit":{"operation":"create","collection":"app.bsky.feed.post"}}`),
+			[]byte(`{"did":"did:plc:obj-event","time_us":1725500011000000,"kind":"commit","commit":{"operation":"create","collection":{"nested":1}}}`),
 		}
 		// Add enough extra rows to exercise parallel multi-range scans.
 		for i := 0; i < 240; i++ {
@@ -223,6 +225,8 @@ func syntheticRowDocs(projection string) [][]byte {
 		[]byte(`{"did":"1234567.5","time_us":1725500005000000,"kind":"commit","operation":"create","event":"1234567.5"}`),
 		[]byte(`{"did":1234567.5,"time_us":1725500006000000,"kind":"commit","operation":"create","event":"app.bsky.feed.post"}`),
 		[]byte(`{"did":"1234567.5","time_us":1725500009000000,"kind":"commit","operation":"create","event":"app.bsky.feed.post"}`),
+		[]byte(`{"did":[],"time_us":1725500010000000,"kind":"commit","operation":"create","event":"app.bsky.feed.post"}`),
+		[]byte(`{"did":"did:plc:obj-event","time_us":1725500011000000,"kind":"commit","operation":"create","event":{"nested":1}}`),
 	}
 	for i := 0; i < 240; i++ {
 		col := "app.bsky.feed.like"
