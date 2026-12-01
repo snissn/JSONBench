@@ -1587,6 +1587,9 @@ func (r *countingReader) Read(p []byte) (int, error) {
 func buildDocument(raw []byte, format collections.DocumentFormat, projection, storageLayout string, encoder *collections.TemplateV1Encoder) ([]byte, error) {
 	if projection == "full" {
 		if format == collections.DocumentFormatTemplateV1 {
+			if encoder != nil {
+				return encoder.EncodeDocumentJSON(raw)
+			}
 			return collections.EncodeTemplateV1DocumentJSON(raw)
 		}
 		if storageLayout == storageLayoutColumnStoreFullPrepared {
