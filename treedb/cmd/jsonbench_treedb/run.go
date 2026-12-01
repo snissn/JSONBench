@@ -1338,7 +1338,7 @@ func loadData(collection *collections.Collection, backend *backenddb.DB, cfg run
 		pendingSeals = nil
 		drainElapsed := time.Since(drainStart)
 		engineCommitElapsed += drainElapsed
-		out.InsertSec += seconds(drainElapsed)
+		pipelineStats.InsertElapsed += drainElapsed
 	}
 	// Pipeline work excludes only channel-send wait. Reservation admission and
 	// the depth-zero credit handoff also leave the producer idle; remove those
