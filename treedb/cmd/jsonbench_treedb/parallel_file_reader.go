@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"os"
 	"sync"
 )
 
@@ -40,6 +41,10 @@ func startParallelFileReaders(ctx context.Context, files []string, maxInputLineB
 				defer fileWG.Done()
 				defer func() { <-sem }()
 				defer close(chans[idx])
+				var fileCompBytes int64
+				if st, statErr := os.Stat(filePath); statErr == nil {
+					fileCompBytes = st.Size()
+				}
 				const chunkLines = 4000
 				slab := make([]byte, 0, 2<<20)
 				lens := make([]uint32, 0, chunkLines)
@@ -48,7 +53,8 @@ func startParallelFileReaders(ctx context.Context, files []string, maxInputLineB
 					if len(lens) == 0 {
 						return true
 					}
-					ch := parsedLineChunk{slab: slab, lens: lens, valid: valid}
+					chunkBytes := int64(len(slab)) + int64(len(lens))
+					ch := parsedLineChunk{slab: slab, lens: lens, valid: valid, readB: chunkBytes, compB: fileCompBytes}
 					select {
 					case <-subCtx.Done():
 						return false

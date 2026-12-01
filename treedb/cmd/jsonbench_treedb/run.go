@@ -538,7 +538,9 @@ func runTreeDBBenchmarkWithOpener(cfg runConfig, open backendOpener) (runResult,
 		}
 		compaction = &compact
 	}
+	var reopenBeforePrepSec float64
 	if cfg.QueryMode == queryModeFirstTouchAfterOpen || cfg.StorageLayout == storageLayoutColumnStoreFullPrepared {
+		reopenBeforePrepStart := time.Now()
 		closeBackend := cleanup
 		if err := closeBackend(); err != nil {
 			return runResult{}, fmt.Errorf("close backend before query-ready reopen: %w", err)
@@ -554,6 +556,7 @@ func runTreeDBBenchmarkWithOpener(cfg runConfig, open backendOpener) (runResult,
 		if err != nil {
 			return runResult{}, fmt.Errorf("reopen collection for query execution: %w", err)
 		}
+		reopenBeforePrepSec = seconds(time.Since(reopenBeforePrepStart))
 	}
 	var queryReadyPreparation *collections.QueryReadyColumnPreparedGeneration
 	var queryReadyPreparationStats *collections.QueryReadyColumnPreparationStats
@@ -576,6 +579,9 @@ func runTreeDBBenchmarkWithOpener(cfg runConfig, open backendOpener) (runResult,
 			err = errors.Join(err, stopErr)
 		}
 		if err != nil {
+			if queryReadyPreparation != nil {
+				err = errors.Join(err, queryReadyPreparation.Close())
+			}
 			return runResult{}, fmt.Errorf("prepare query-ready column generation: %w", err)
 		}
 		stats := queryReadyPreparation.Stats()
@@ -670,7 +676,7 @@ func runTreeDBBenchmarkWithOpener(cfg runConfig, open backendOpener) (runResult,
 				return compaction.WallSec
 			}
 			return 0
-		}() + queryReadyPrepareSec,
+		}() + reopenBeforePrepSec + queryReadyPrepareSec,
 		Notes: runNotes(cfg),
 	}, nil
 }
@@ -1211,11 +1217,15 @@ func loadData(collection *collections.Collection, backend *backenddb.DB, cfg run
 						compressedBytes = chunk.compB
 						continue
 					}
+					if chunk.compB > 0 {
+						compressedBytes = chunk.compB
+					}
 					off := 0
 					for li, ln := range chunk.lens {
 						end := off + int(ln)
 						raw := chunk.slab[off:end:end]
 						off = end
+						readBytes += int64(ln) + 1
 						if perr := processLine(raw, true, chunk.valid[li]); perr != nil {
 							if errors.Is(perr, errStopScan) {
 								break
@@ -1227,6 +1237,9 @@ func loadData(collection *collections.Collection, backend *backenddb.DB, cfg run
 					if err != nil || targetReached() {
 						break
 					}
+				}
+				if err == nil && ctx.Err() != nil {
+					err = ctx.Err()
 				}
 			} else {
 				readBytes, compressedBytes, err = scanInputFile(path, maxInputLineBytes, func(raw []byte) error {

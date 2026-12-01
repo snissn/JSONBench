@@ -237,14 +237,16 @@ run_cell() {
   if [[ ${#allow_errors_arg[@]} -gt 0 ]]; then
     cmd+=("${allow_errors_arg[@]}")
   fi
+  local cell_id
+  cell_id="$(basename "$cell_dir")"
   if [[ -n "$LOAD_PROFILE_DIR" ]]; then
-    cmd+=(-load-profile-dir "$LOAD_PROFILE_DIR")
+    cmd+=(-load-profile-dir "$LOAD_PROFILE_DIR/$cell_id")
   fi
   if [[ -n "$PREPARE_PROFILE_DIR" ]]; then
-    cmd+=(-prepare-profile-dir "$PREPARE_PROFILE_DIR")
+    cmd+=(-prepare-profile-dir "$PREPARE_PROFILE_DIR/$cell_id")
   fi
   if [[ -n "$QUERY_PROFILE_DIR" ]]; then
-    cmd+=(-query-profile-dir "$QUERY_PROFILE_DIR")
+    cmd+=(-query-profile-dir "$QUERY_PROFILE_DIR/$cell_id")
   fi
   cmd+=(
     -out "$cell_dir/result.json"
