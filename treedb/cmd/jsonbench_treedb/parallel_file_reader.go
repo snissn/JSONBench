@@ -7,13 +7,13 @@ import (
 )
 
 type parsedLineChunk struct {
-	slab    []byte
-	lens    []uint32
-	valid   []bool
-	err     error
-	done    bool
-	readB   int64
-	compB   int64
+	slab  []byte
+	lens  []uint32
+	valid []bool
+	err   error
+	done  bool
+	readB int64
+	compB int64
 }
 
 func startParallelFileReaders(ctx context.Context, files []string, maxInputLineBytes, readers int) ([]chan parsedLineChunk, func()) {

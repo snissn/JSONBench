@@ -252,22 +252,22 @@ type documentScanStatsResult struct {
 }
 
 type queryRun struct {
-	Name         string                `json:"name"`
-	SQL          string                `json:"sql"`
-	QueryMode    string                `json:"query_mode"`
-	MetadataMode string                `json:"metadata_mode"`
+	Name          string                `json:"name"`
+	SQL           string                `json:"sql"`
+	QueryMode     string                `json:"query_mode"`
+	MetadataMode  string                `json:"metadata_mode"`
 	AttemptsSec   []float64             `json:"attempts_seconds"`
 	FirstSec      float64               `json:"first_seconds,omitempty"`
 	BestSec       float64               `json:"best_seconds"`
 	MedianSec     float64               `json:"median_seconds"`
 	MaxSec        float64               `json:"max_seconds,omitempty"`
 	ColdReopenSec float64               `json:"cold_reopen_seconds,omitempty"`
-	RowsScanned  int                   `json:"rows_scanned"`
-	ResultRows   int                   `json:"result_rows"`
-	ResultHash   string                `json:"result_hash"`
-	Preview      []queryRow            `json:"preview,omitempty"`
-	Diagnostics  queryDiagnostics      `json:"diagnostics,omitempty"`
-	Profiles     []queryAttemptProfile `json:"attempt_profiles,omitempty"`
+	RowsScanned   int                   `json:"rows_scanned"`
+	ResultRows    int                   `json:"result_rows"`
+	ResultHash    string                `json:"result_hash"`
+	Preview       []queryRow            `json:"preview,omitempty"`
+	Diagnostics   queryDiagnostics      `json:"diagnostics,omitempty"`
+	Profiles      []queryAttemptProfile `json:"attempt_profiles,omitempty"`
 }
 
 type queryRow map[string]any
@@ -665,8 +665,13 @@ func runTreeDBBenchmarkWithOpener(cfg runConfig, open backendOpener) (runResult,
 		QueryReadyPreparation:         queryReadyPreparationStats,
 		QueryReadyPrepareSec:          queryReadyPrepareSec,
 		PrepareProfile:                prepareProfileFiles,
-		IngestToQueryReadySec:         load.WallSec + func() float64 { if compaction != nil { return compaction.WallSec }; return 0 }() + queryReadyPrepareSec,
-		Notes:                         runNotes(cfg),
+		IngestToQueryReadySec: load.WallSec + func() float64 {
+			if compaction != nil {
+				return compaction.WallSec
+			}
+			return 0
+		}() + queryReadyPrepareSec,
+		Notes: runNotes(cfg),
 	}, nil
 }
 
