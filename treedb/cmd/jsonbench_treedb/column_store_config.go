@@ -9,6 +9,8 @@ import (
 
 const (
 	storageLayoutRow                         = "row"
+	storageLayoutRowWithColumnSidecars       = "row-with-column-sidecars"
+	storageLayoutColumnShredded              = "column-shredded"
 	storageLayoutColumnStore                 = "column-store"
 	storageLayoutColumnStorePrepared         = "column-store-prepared"
 	storageLayoutColumnStorePreparedMetadata = "column-store-prepared-metadata"
@@ -32,8 +34,12 @@ const (
 
 func normalizeStorageLayout(raw string) (string, error) {
 	switch strings.ToLower(strings.TrimSpace(raw)) {
-	case "", storageLayoutRow, "rows", "row-store", "rowstore":
+	case "", storageLayoutRow, "row-only", "row_only", "rows", "row-store", "rowstore":
 		return storageLayoutRow, nil
+	case storageLayoutRowWithColumnSidecars, "row_with_column_sidecars", "column-full", "column_full":
+		return storageLayoutRowWithColumnSidecars, nil
+	case storageLayoutColumnShredded, "column_shredded":
+		return storageLayoutColumnShredded, nil
 	case storageLayoutColumnStore, "column", "columns", "column_store", "columnstore":
 		return storageLayoutColumnStore, nil
 	case storageLayoutColumnStorePrepared, "column_store_prepared", "column-store-prepared-scan", "column_store_prepared_scan":
@@ -51,6 +57,34 @@ func normalizeStorageLayout(raw string) (string, error) {
 	default:
 		return "", fmt.Errorf("unsupported -storage-layout %q", raw)
 	}
+}
+
+func normalizeRowCompression(raw string) (collections.RowStoreCompressionMode, error) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "", string(collections.RowStoreCompressionDefaultLZ4):
+		return collections.RowStoreCompressionDefaultLZ4, nil
+	case string(collections.RowStoreCompressionOuterLeafZSTD), "outer_zstd":
+		return collections.RowStoreCompressionOuterLeafZSTD, nil
+	case string(collections.RowStoreCompressionOuterLeafDictZSTD), "outer_dict_zstd":
+		return collections.RowStoreCompressionOuterLeafDictZSTD, nil
+	case string(collections.RowStoreCompressionMicroblockZSTD), "microblock_zstd":
+		return collections.RowStoreCompressionMicroblockZSTD, nil
+	case string(collections.RowStoreCompressionMicroblockDictZSTD), "microblock_dict_zstd":
+		return collections.RowStoreCompressionMicroblockDictZSTD, nil
+	default:
+		return "", fmt.Errorf("unsupported -row-compression %q", raw)
+	}
+}
+
+func effectiveRowCompression(cfg runConfig) (collections.RowStoreCompressionMode, error) {
+	mode, err := normalizeRowCompression(cfg.RowCompression)
+	if err != nil {
+		return "", err
+	}
+	if mode == collections.RowStoreCompressionDefaultLZ4 && cfg.RowMicroblocks {
+		return collections.RowStoreCompressionMicroblockZSTD, nil
+	}
+	return mode, nil
 }
 
 func normalizeQueryMode(raw string) (string, error) {
@@ -85,7 +119,11 @@ func validateStorageLayoutConfig(cfg runConfig) error {
 	if !isColumnStoreLayout(cfg.StorageLayout) {
 		return nil
 	}
-	if cfg.Format != "json" {
+	if isRowWithColumnSidecarsLayout(cfg.StorageLayout) {
+		if cfg.Format != "json" && cfg.Format != "template-v1" {
+			return fmt.Errorf("-storage-layout %s supports -format json or template-v1 only", cfg.StorageLayout)
+		}
+	} else if cfg.Format != "json" {
 		return fmt.Errorf("-storage-layout %s currently supports -format json only", cfg.StorageLayout)
 	}
 	if isFullDataColumnStoreLayout(cfg.StorageLayout) {
@@ -106,9 +144,17 @@ func validateStorageLayoutConfig(cfg runConfig) error {
 	return nil
 }
 
+func isRowWithColumnSidecarsLayout(layout string) bool {
+	return layout == storageLayoutRowWithColumnSidecars || layout == storageLayoutHybridRowColumnPrepared
+}
+
+func isShreddedPreparedColumnLayout(layout string) bool {
+	return layout == storageLayoutColumnShredded || layout == storageLayoutColumnStoreFullPrepared
+}
+
 func isColumnStoreLayout(layout string) bool {
 	switch layout {
-	case storageLayoutColumnStore, storageLayoutColumnStorePrepared, storageLayoutColumnStorePreparedMetadata, storageLayoutColumnStoreFull, storageLayoutColumnStoreFullPrepared, storageLayoutHybridRowColumnPrepared:
+	case storageLayoutRowWithColumnSidecars, storageLayoutColumnShredded, storageLayoutColumnStore, storageLayoutColumnStorePrepared, storageLayoutColumnStorePreparedMetadata, storageLayoutColumnStoreFull, storageLayoutColumnStoreFullPrepared, storageLayoutHybridRowColumnPrepared:
 		return true
 	default:
 		return false
@@ -116,15 +162,15 @@ func isColumnStoreLayout(layout string) bool {
 }
 
 func isFullDataColumnStoreLayout(layout string) bool {
-	return layout == storageLayoutColumnStoreFull || layout == storageLayoutColumnStoreFullPrepared || layout == storageLayoutHybridRowColumnPrepared
+	return layout == storageLayoutColumnStoreFull || isShreddedPreparedColumnLayout(layout) || isRowWithColumnSidecarsLayout(layout)
 }
 
 func isPreparedColumnStoreLayout(layout string) bool {
-	return layout == storageLayoutColumnStorePrepared || layout == storageLayoutColumnStorePreparedMetadata || layout == storageLayoutColumnStoreFullPrepared || layout == storageLayoutHybridRowColumnPrepared
+	return layout == storageLayoutColumnStorePrepared || layout == storageLayoutColumnStorePreparedMetadata || isShreddedPreparedColumnLayout(layout) || isRowWithColumnSidecarsLayout(layout)
 }
 
 func isFullPreparedColumnStoreLayout(layout string) bool {
-	return layout == storageLayoutColumnStoreFullPrepared || layout == storageLayoutHybridRowColumnPrepared
+	return isShreddedPreparedColumnLayout(layout) || isRowWithColumnSidecarsLayout(layout)
 }
 
 func columnStoreUsesAggregateMetadata(layout, query string) bool {
@@ -148,7 +194,7 @@ func columnStoreAggregateMetadataNameForQuery(layout, query string) (string, boo
 		default:
 			return "", false
 		}
-	case storageLayoutColumnStoreFullPrepared, storageLayoutHybridRowColumnPrepared:
+	case storageLayoutColumnShredded, storageLayoutColumnStoreFullPrepared, storageLayoutRowWithColumnSidecars, storageLayoutHybridRowColumnPrepared:
 		switch query {
 		case "q1":
 			return columnStoreQ1AggregateMetadataName, true
@@ -181,8 +227,12 @@ func treeDBEngineName(cfg runConfig) string {
 		return "treedb-collections-column-store-prepared-metadata-direct-go"
 	case storageLayoutColumnStoreFull:
 		return "treedb-collections-column-store-full-direct-go"
+	case storageLayoutColumnShredded:
+		return "treedb-collections-column-shredded-go"
 	case storageLayoutColumnStoreFullPrepared:
 		return "treedb-collections-column-store-full-prepared-metadata-go"
+	case storageLayoutRowWithColumnSidecars:
+		return "treedb-collections-row-with-column-sidecars-go"
 	case storageLayoutHybridRowColumnPrepared:
 		return "treedb-collections-hybrid-row-column-prepared-go"
 	default:
@@ -191,26 +241,47 @@ func treeDBEngineName(cfg runConfig) string {
 }
 
 func runNotes(cfg runConfig) []string {
+	rowMode, err := effectiveRowCompression(cfg)
+	if err != nil {
+		rowMode = collections.RowStoreCompressionDefaultLZ4
+	}
 	if !isColumnStoreLayout(cfg.StorageLayout) {
-		return nil
+		var notes []string
+		if rowMode != collections.RowStoreCompressionDefaultLZ4 {
+			notes = append(notes, fmt.Sprintf("storage_layout=%s stores full primary _id documents in format=%s with row_compression=%s.", cfg.StorageLayout, cfg.Format, rowMode))
+		}
+		if cfg.AllowErrors {
+			notes = append(notes, "allow-errors skips malformed JSON input rows before TreeDB insertion to match ClickHouse JSONAsObject allow-errors comparison runs.")
+		}
+		return notes
 	}
 	var inputNotes []string
 	if cfg.AllowErrors {
 		inputNotes = append(inputNotes, "allow-errors skips malformed JSON input rows before TreeDB insertion to match ClickHouse JSONAsObject allow-errors comparison runs.")
 	}
 	if isFullDataColumnStoreLayout(cfg.StorageLayout) {
-		notes := []string{
-			fmt.Sprintf("storage_layout=%s stores full source JSON by retaining non-declared fields and declaring JSONBench hot-path columns in TreeDB typed column parts.", cfg.StorageLayout),
-			fmt.Sprintf("storage_layout=%s reconstructs documents from retained JSON plus typed columns; query timing uses physical column queries, not document reconstruction.", cfg.StorageLayout),
-			fmt.Sprintf("storage_layout=%s forces TreeDB durable command-WAL mode because current column-store publication requires it.", cfg.StorageLayout),
-			"full-data column-store cells do not use load-time sentinel masking; q2/q3/q4/q4a/q4b/q5 predicates are evaluated as real physical predicates or predicate-qualified aggregate metadata; qexpr scans/evaluates typed time_us cells.",
+		var notes []string
+		if isRowWithColumnSidecarsLayout(cfg.StorageLayout) {
+			notes = []string{
+				fmt.Sprintf("storage_layout=%s stores full primary _id documents in format=%s (row_compression=%s) alongside projected typed column sidecars for JSONBench hot-path columns.", cfg.StorageLayout, cfg.Format, rowMode),
+				fmt.Sprintf("storage_layout=%s serves _id point reads directly from the primary row store and analytical queries from projected column sidecars.", cfg.StorageLayout),
+				fmt.Sprintf("storage_layout=%s forces TreeDB durable command-WAL mode because current column-store publication requires it.", cfg.StorageLayout),
+				"full-data column-store cells do not use load-time sentinel masking; q2/q3/q4/q4a/q4b/q5 predicates are evaluated as real physical predicates or predicate-qualified aggregate metadata; qexpr scans/evaluates typed time_us cells.",
+			}
+		} else {
+			notes = []string{
+				fmt.Sprintf("storage_layout=%s stores full source JSON by retaining non-declared fields and declaring JSONBench hot-path columns in TreeDB typed column parts.", cfg.StorageLayout),
+				fmt.Sprintf("storage_layout=%s reconstructs documents from retained JSON plus typed columns; query timing uses physical column queries, not document reconstruction.", cfg.StorageLayout),
+				fmt.Sprintf("storage_layout=%s forces TreeDB durable command-WAL mode because current column-store publication requires it.", cfg.StorageLayout),
+				"full-data column-store cells do not use load-time sentinel masking; q2/q3/q4/q4a/q4b/q5 predicates are evaluated as real physical predicates or predicate-qualified aggregate metadata; qexpr scans/evaluates typed time_us cells.",
+			}
 		}
 		notes = append(notes, inputNotes...)
 		if isFullPreparedColumnStoreLayout(cfg.StorageLayout) {
 			if cfg.MetadataMode == metadataModeNoAggregateMetadata {
-				notes = append(notes, "column-store-full-prepared with no_aggregate_metadata declares no aggregate metadata, reopens the database, builds one query-ready base generation from recovery-authoritative typed-column parts outside timed query attempts, and routes q1-q5 plus qexpr through encoded base-plus-delta execution. hot_prepared_run also opens each exact physical runner outside timed attempts; generation preparation time, memory bounds, allocation/copy accounting, and output bytes are reported separately.")
+				notes = append(notes, fmt.Sprintf("%s with no_aggregate_metadata declares no aggregate metadata, reopens the database, builds one query-ready base generation from recovery-authoritative typed-column parts outside timed query attempts, and routes q1-q5 plus qexpr through encoded base-plus-delta execution. hot_prepared_run also opens each exact physical runner outside timed attempts; generation preparation time, memory bounds, allocation/copy accounting, and output bytes are reported separately.", cfg.StorageLayout))
 			} else {
-				notes = append(notes, "column-store-full-prepared with auto_aggregate_metadata declares compact low-cardinality aggregate metadata for q1 (event_count) and q3 (feed_event_hour_count), builds one query-ready base generation from recovery-authoritative typed-column parts outside timed query attempts, and routes q2, q4, q5, and qexpr through encoded base-plus-delta execution. hot_prepared_run also opens each exact physical runner outside timed attempts; generation preparation time, memory bounds, allocation/copy accounting, and output bytes are reported separately.")
+				notes = append(notes, fmt.Sprintf("%s with auto_aggregate_metadata declares compact low-cardinality aggregate metadata for q1 (event_count) and q3 (feed_event_hour_count), builds one query-ready base generation from recovery-authoritative typed-column parts outside timed query attempts, and routes q2, q4, q5, and qexpr through encoded base-plus-delta execution. hot_prepared_run also opens each exact physical runner outside timed attempts; generation preparation time, memory bounds, allocation/copy accounting, and output bytes are reported separately.", cfg.StorageLayout))
 			}
 		}
 		return notes
@@ -236,7 +307,51 @@ func runNotes(cfg runConfig) []string {
 	return notes
 }
 
+func columnSidecarConfigForRun(cfg runConfig) (*collections.ProjectedColumnSidecarsConfig, error) {
+	fields := []string{"event", "did", "kind", "operation", "time_us"}
+	columns := make([]collections.ColumnStoreColumn, 0, len(fields))
+	var sortKey []collections.ColumnSortKey
+	for _, field := range fields {
+		col, err := columnStoreColumnForField(field, true)
+		if err != nil {
+			return nil, err
+		}
+		columns = append(columns, col)
+		if field == "time_us" {
+			sortKey = []collections.ColumnSortKey{{Column: "time_us"}}
+		}
+	}
+	var aggMeta []collections.ColumnAggregateMetadata
+	if cfg.MetadataMode != metadataModeNoAggregateMetadata {
+		aggMeta = columnStoreFullPreparedAggregateMetadata()
+	}
+	return &collections.ProjectedColumnSidecarsConfig{
+		Columns:           columns,
+		SortKey:           sortKey,
+		AggregateMetadata: aggMeta,
+		ProfileSupport:    collections.ColumnStoreProfileBenchmarkRelaxed,
+	}, nil
+}
+
 func columnStoreConfigForRun(cfg runConfig) (*collections.ColumnStoreConfig, error) {
+	if isRowWithColumnSidecarsLayout(cfg.StorageLayout) {
+		sidecars, err := columnSidecarConfigForRun(cfg)
+		if err != nil {
+			return nil, err
+		}
+		docFormat, err := collectionFormat(cfg.Format)
+		if err != nil {
+			return nil, err
+		}
+		colCfg := collections.NewProjectedColumnSidecarConfigForFormat(
+			docFormat,
+			sidecars.Columns,
+			sidecars.SortKey,
+			sidecars.AggregateMetadata,
+		)
+		colCfg.ProfileSupport = sidecars.ProfileSupport
+		return colCfg, nil
+	}
 	colCfg, err := columnStoreConfigForProjection(cfg.Projection, cfg.StorageLayout, cfg.RetainedPayloadEncoding)
 	if err != nil || colCfg == nil {
 		return colCfg, err
@@ -278,7 +393,7 @@ func columnStoreConfigForProjection(projection, storageLayout, retainedPayloadEn
 			sortKey = []collections.ColumnSortKey{{Column: "time_us"}}
 		}
 	}
-	if storageLayout == storageLayoutHybridRowColumnPrepared {
+	if isRowWithColumnSidecarsLayout(storageLayout) {
 		cfg := collections.NewProjectedColumnSidecarConfig(columns, sortKey, columnStoreFullPreparedAggregateMetadata())
 		cfg.ProfileSupport = collections.ColumnStoreProfileBenchmarkRelaxed
 		return cfg, nil
@@ -297,7 +412,7 @@ func columnStoreConfigForProjection(projection, storageLayout, retainedPayloadEn
 			cfg.RetainedPayloadEncoding = retainedEncoding
 		}
 	}
-	if fullData && storageLayout == storageLayoutColumnStoreFullPrepared {
+	if fullData && isShreddedPreparedColumnLayout(storageLayout) {
 		cfg.AggregateMetadata = columnStoreFullPreparedAggregateMetadata()
 	} else if name, ok := columnStoreAggregateMetadataNameForQuery(storageLayout, projection); ok {
 		cfg.AggregateMetadata = []collections.ColumnAggregateMetadata{{
