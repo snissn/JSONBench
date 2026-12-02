@@ -275,7 +275,9 @@ func runRowQ2(collection *collections.Collection, cfg runConfig, _ int) (queryCo
 		eventPath,
 		didPath,
 	}
-	baseProj, err := collection.NewRowFieldProjector(paths, collections.RowFieldProjectorOptions{})
+	baseProj, err := collection.NewRowFieldProjector(paths, collections.RowFieldProjectorOptions{
+		RequiredRawJSONSubstrings: [][]byte{rowBytesCreate},
+	})
 	if err != nil {
 		return queryComputation{}, err
 	}
@@ -418,7 +420,10 @@ func runRowQ3(collection *collections.Collection, cfg runConfig, _ int) (queryCo
 		rowProjectionPath(cfg.Projection, "event"),
 		rowProjectionPath(cfg.Projection, "time_us"),
 	}
-	baseProj, err := collection.NewRowFieldProjector(paths, collections.RowFieldProjectorOptions{})
+	baseProj, err := collection.NewRowFieldProjector(paths, collections.RowFieldProjectorOptions{
+		RequiredRawJSONSubstrings:    [][]byte{rowBytesCreate},
+		RequiredAnyRawJSONSubstrings: [][]byte{rowBytesFeedPost, rowBytesFeedRepost, rowBytesFeedLike},
+	})
 	if err != nil {
 		return queryComputation{}, err
 	}
@@ -538,13 +543,10 @@ func runRowQ3(collection *collections.Collection, cfg runConfig, _ int) (queryCo
 	}, nil
 }
 
-func rowPostProjectorOptions(projection string) collections.RowFieldProjectorOptions {
-	if projection == "full" {
-		return collections.RowFieldProjectorOptions{
-			RequiredRawJSONSubstrings: [][]byte{rowBytesFeedPost},
-		}
+func rowPostProjectorOptions(_ string) collections.RowFieldProjectorOptions {
+	return collections.RowFieldProjectorOptions{
+		RequiredRawJSONSubstrings: [][]byte{rowBytesFeedPost, rowBytesCreate},
 	}
-	return collections.RowFieldProjectorOptions{}
 }
 
 func runRowQ4(collection *collections.Collection, cfg runConfig, _ int) (queryComputation, error) {
