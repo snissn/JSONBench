@@ -454,3 +454,51 @@ func TestJ1ParallelReaderBudgetRespectedUnderTightEnginePrepareMaxBytes(t *testi
 		t.Fatalf("query hash mismatch between tight and generous budgets")
 	}
 }
+
+func TestJ1PreparedBatchFlushesAtSourceByteCeiling(t *testing.T) {
+	// Generate 6,000 valid ~2.1 KiB JSON documents (~12.6 MiB total > 10 MiB
+	// sourceBatchCeiling) with BatchSize=16000 so the accumulator must flush
+	// before BatchSize is reached instead of failing with a resource-limit error.
+	const numDocs = 6000
+	pad := strings.Repeat("a", 2048)
+	line := `{"did":"did:plc:alice","time_us":1700000000000000,"kind":"commit","commit":{"operation":"create","collection":"app.bsky.feed.post","record":{"text":"` + pad + `"}}}`
+	var b strings.Builder
+	b.Grow(numDocs * (len(line) + 1))
+	for i := 0; i < numDocs; i++ {
+		b.WriteString(line)
+		b.WriteString("\n")
+	}
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "file_0001.json"), []byte(b.String()), 0o644); err != nil {
+		t.Fatalf("write large-doc fixture: %v", err)
+	}
+
+	cfg, err := parseRunFlags([]string{
+		"-data-dir", dir,
+		"-db-dir", t.TempDir(),
+		"-reset",
+		"-scale", "subset",
+		"-rows", itoa(numDocs),
+		"-max-files", "1",
+		"-format", "json",
+		"-storage-layout", "row",
+		"-projection", "full",
+		"-queries", "q1",
+		"-batch-size", "16000",
+		"-engine-prepare-depth", "1",
+		"-tries", "1",
+	})
+	if err != nil {
+		t.Fatalf("parseRunFlags: %v", err)
+	}
+	res, err := runTreeDBBenchmark(cfg)
+	if err != nil {
+		t.Fatalf("runTreeDBBenchmark: %v", err)
+	}
+	if res.DatasetSize != numDocs {
+		t.Fatalf("dataset_size=%d want %d", res.DatasetSize, numDocs)
+	}
+	if res.Load.EnginePreparePath != "prepared" || res.Load.Batches < 2 {
+		t.Fatalf("expected >=2 byte-flushed prepared batches, got path=%q batches=%d", res.Load.EnginePreparePath, res.Load.Batches)
+	}
+}

@@ -1251,6 +1251,17 @@ func loadData(collection *collections.Collection, backend *backenddb.DB, cfg run
 				if len(raw) > 128<<10 {
 					return fmt.Errorf("%w: document at input row %d exceeds prepared 128 KiB limit", collections.ErrPreparedInsertResourceLimit, out.InputRows)
 				}
+				if len(ids) > 0 && logicalBytes+int64(len(raw)+8) > sourceBatchCeiling {
+					if err := emitBatch(); err != nil {
+						return err
+					}
+					if err := ensureBatchBuffers(); err != nil {
+						return err
+					}
+				}
+				if logicalBytes+int64(len(raw)+8) > sourceBatchCeiling {
+					return fmt.Errorf("%w: prepared source batch exceeds %d bytes at input row %d", collections.ErrPreparedInsertResourceLimit, sourceBatchCeiling, out.InputRows)
+				}
 				// The full projection clones this source row. Check the request
 				// and outer slice capacities before the clone can allocate.
 				outerBytes := int64(cap(ids)+cap(docs)) * 24
@@ -1268,9 +1279,6 @@ func loadData(collection *collections.Collection, backend *backenddb.DB, cfg run
 						return err
 					}
 					currentReservation = needed
-				}
-				if logicalBytes+int64(len(raw)+8) > sourceBatchCeiling {
-					return fmt.Errorf("%w: prepared source batch exceeds %d bytes at input row %d", collections.ErrPreparedInsertResourceLimit, sourceBatchCeiling, out.InputRows)
 				}
 			}
 			if sourceHasher != nil {
