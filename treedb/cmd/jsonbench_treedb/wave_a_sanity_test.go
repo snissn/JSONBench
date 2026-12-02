@@ -73,7 +73,6 @@ func TestWaveACanonicalAndLegacyStorageLayoutAndCompressionParsing(t *testing.T)
 	cfg, err := parseRunFlags([]string{
 		"-storage-layout", "row",
 		"-row-microblocks",
-		"-row-dict-id", "42",
 	})
 	if err != nil {
 		t.Fatalf("parseRunFlags -row-microblocks: %v", err)
@@ -81,8 +80,14 @@ func TestWaveACanonicalAndLegacyStorageLayoutAndCompressionParsing(t *testing.T)
 	if cfg.RowCompression != string(collections.RowStoreCompressionMicroblockZSTD) {
 		t.Fatalf("RowCompression=%q want %q", cfg.RowCompression, collections.RowStoreCompressionMicroblockZSTD)
 	}
-	if cfg.RowDictID != 42 {
-		t.Fatalf("RowDictID=%d want 42", cfg.RowDictID)
+	if cfg.RowDictID != 0 {
+		t.Fatalf("RowDictID=%d want 0", cfg.RowDictID)
+	}
+	if _, err := parseRunFlags([]string{
+		"-storage-layout", "row",
+		"-row-dict-id", "42",
+	}); err == nil || !strings.Contains(err.Error(), "-row-dict-id > 0 is not yet supported") {
+		t.Fatalf("expected nonzero -row-dict-id error, got %v", err)
 	}
 
 	// row-with-column-sidecars allows both json and template-v1.

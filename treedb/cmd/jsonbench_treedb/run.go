@@ -417,6 +417,9 @@ func parseRunFlags(args []string) (runConfig, error) {
 	if cfg.RowMicroblockBytes <= 0 {
 		return cfg, errors.New("-row-microblock-bytes must be positive")
 	}
+	if cfg.RowDictID != 0 {
+		return cfg, errors.New("-row-dict-id > 0 is not yet supported; pass 0 for automatic dictionary selection")
+	}
 	if cfg.PointReadSamples < 0 {
 		return cfg, errors.New("-point-read-samples must be non-negative")
 	}
@@ -486,6 +489,9 @@ func runTreeDBBenchmarkWithOpener(cfg runConfig, open backendOpener) (runResult,
 		return runResult{}, err
 	}
 	cfg.RowCompression = string(rowCompression)
+	if cfg.RowDictID != 0 {
+		return runResult{}, errors.New("-row-dict-id > 0 is not yet supported; pass 0 for automatic dictionary selection")
+	}
 	cfg.QueryMode, err = normalizeQueryMode(cfg.QueryMode)
 	if err != nil {
 		return runResult{}, err
@@ -811,25 +817,24 @@ func compactLoadedData(ctx context.Context, collection *collections.Collection, 
 		}
 	}
 
-	stats, err := collection.CompactStorage(ctx, collections.CompactStorageOptions{
+	const maxCompactStoragePasses = 4
+	compactOpts := collections.CompactStorageOptions{
 		SyncEachPhase:            true,
 		ValueLogRewriteBatchSize: cfg.CompactBatchSize,
-	})
-	if err != nil {
-		return out, fmt.Errorf("compact storage: %w", err)
 	}
-	if !stats.Storage.FullyCompacted {
+	stats, err := collection.CompactStorage(ctx, compactOpts)
+	if err != nil {
+		return out, fmt.Errorf("compact storage pass 1: %w", err)
+	}
+	for pass := 2; pass <= maxCompactStoragePasses && !stats.Storage.FullyCompacted; pass++ {
 		if backend != nil {
 			if err := backend.Checkpoint(); err != nil {
-				return out, fmt.Errorf("checkpoint before second compact storage pass: %w", err)
+				return out, fmt.Errorf("checkpoint before compact storage pass %d: %w", pass, err)
 			}
 		}
-		stats, err = collection.CompactStorage(ctx, collections.CompactStorageOptions{
-			SyncEachPhase:            true,
-			ValueLogRewriteBatchSize: cfg.CompactBatchSize,
-		})
+		stats, err = collection.CompactStorage(ctx, compactOpts)
 		if err != nil {
-			return out, fmt.Errorf("compact storage second pass: %w", err)
+			return out, fmt.Errorf("compact storage pass %d: %w", pass, err)
 		}
 	}
 	if !stats.Storage.FullyCompacted {
