@@ -1,0 +1,366 @@
+package main
+
+import (
+	"compress/gzip"
+	"context"
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
+	"testing"
+
+	"github.com/snissn/gomap/TreeDB/collections"
+	"github.com/tidwall/gjson"
+)
+
+func TestJ1NormalizeStorageLayoutHybridAliases(t *testing.T) {
+	aliases := []string{
+		"hybrid-row-column-prepared",
+		"hybrid_row_column_prepared",
+		"hybrid",
+		"hybrid-row-column",
+		"hybrid_row_column",
+		"htap",
+	}
+	for _, raw := range aliases {
+		got, err := normalizeStorageLayout(raw)
+		if err != nil {
+			t.Fatalf("normalizeStorageLayout(%q) err=%v", raw, err)
+		}
+		if got != storageLayoutHybridRowColumnPrepared {
+			t.Fatalf("normalizeStorageLayout(%q)=%q want %q", raw, got, storageLayoutHybridRowColumnPrepared)
+		}
+	}
+}
+
+func TestJ1HybridRowColumnPreparedParityAndPointReadAndRowScan(t *testing.T) {
+	fixtureDir := t.TempDir()
+	fixtureLines := []string{
+		`{"did":"did:plc:alice","time_us":1700000000000000,"kind":"commit","commit":{"rev":"r1","operation":"create","collection":"app.bsky.feed.post","record":{"text":"hello hybrid"}}}`,
+		`{"did":"did:plc:bob","time_us":1700003600000000,"kind":"commit","commit":{"rev":"r2","operation":"create","collection":"app.bsky.feed.like","record":{"subject":"post-1"}}}`,
+		`{"did":"did:plc:alice","time_us":1700007200000000,"kind":"commit","commit":{"rev":"r3","operation":"create","collection":"app.bsky.feed.post","record":{"text":"second post"}}}`,
+		`{"did":"did:plc:carol","time_us":1700010800000000,"kind":"commit","commit":{"rev":"r4","operation":"delete","collection":"app.bsky.feed.post"}}`,
+		`{"did":"did:plc:dora","time_us":1700014400000000,"kind":"identity","commit":{"rev":"r5","operation":"create","collection":"app.bsky.graph.follow"}}`,
+		`{"did":"did:plc:bob","time_us":1700018000000000,"kind":"commit","commit":{"rev":"r6","operation":"create","collection":"app.bsky.feed.repost"}}`,
+	}
+	if err := os.WriteFile(filepath.Join(fixtureDir, "file_0001.json"), []byte(strings.Join(fixtureLines, "\n")+"\n"), 0o644); err != nil {
+		t.Fatalf("write hybrid fixture: %v", err)
+	}
+	rows := len(fixtureLines)
+
+	rowCfg, err := parseRunFlags([]string{
+		"-data-dir", fixtureDir,
+		"-db-dir", t.TempDir(),
+		"-reset",
+		"-scale", "subset",
+		"-rows", itoa(rows),
+		"-max-files", "1",
+		"-format", "json",
+		"-storage-layout", "row",
+		"-projection", "full",
+		"-queries", "all",
+		"-batch-size", "16",
+		"-tries", "1",
+	})
+	if err != nil {
+		t.Fatalf("parseRunFlags row: %v", err)
+	}
+	rowRes, err := runTreeDBBenchmark(rowCfg)
+	if err != nil {
+		t.Fatalf("runTreeDBBenchmark row: %v", err)
+	}
+
+	for _, metaMode := range []string{metadataModeAutoAggregateMetadata, metadataModeNoAggregateMetadata} {
+		t.Run(metaMode, func(t *testing.T) {
+			dbDir := t.TempDir()
+			cfg, err := parseRunFlags([]string{
+				"-data-dir", fixtureDir,
+				"-db-dir", dbDir,
+				"-reset",
+				"-scale", "subset",
+				"-rows", itoa(rows),
+				"-max-files", "1",
+				"-format", "json",
+				"-storage-layout", "hybrid-row-column-prepared",
+				"-metadata-mode", metaMode,
+				"-projection", "full",
+				"-queries", "all",
+				"-batch-size", "16",
+				"-engine-prepare-depth", "1",
+				"-point-read-samples", "20",
+				"-tries", "1",
+			})
+			if err != nil {
+				t.Fatalf("parseRunFlags hybrid: %v", err)
+			}
+			res, err := runTreeDBBenchmark(cfg)
+			if err != nil {
+				t.Fatalf("runTreeDBBenchmark hybrid: %v", err)
+			}
+			if res.StorageLayout != storageLayoutHybridRowColumnPrepared {
+				t.Fatalf("storage_layout=%q want %q", res.StorageLayout, storageLayoutHybridRowColumnPrepared)
+			}
+			if res.Load.EnginePreparePath != "prepared" || res.Load.EnginePreparedBatches == 0 || res.Load.EngineCommittedBatches == 0 {
+				t.Fatalf("expected prepared load path, got %+v", res.Load)
+			}
+			if res.PointReadSamples != 20 || res.PointReadMeanUS <= 0 || res.PointReadP50US <= 0 || res.PointReadP99US < res.PointReadP50US || res.PointReadOpsPerSec <= 0 {
+				t.Fatalf("unexpected point read metrics: samples=%d mean=%.2f p50=%.2f p99=%.2f ops=%.2f",
+					res.PointReadSamples, res.PointReadMeanUS, res.PointReadP50US, res.PointReadP99US, res.PointReadOpsPerSec)
+			}
+			if len(res.Queries) != len(rowRes.Queries) {
+				t.Fatalf("query count=%d want %d", len(res.Queries), len(rowRes.Queries))
+			}
+			for i := range rowRes.Queries {
+				if res.Queries[i].Name != rowRes.Queries[i].Name || res.Queries[i].ResultHash != rowRes.Queries[i].ResultHash {
+					t.Fatalf("query %s hash mismatch: hybrid=%s row=%s", rowRes.Queries[i].Name, res.Queries[i].ResultHash, rowRes.Queries[i].ResultHash)
+				}
+			}
+
+			// Reopen hybrid DB and verify lossless full JSON via Get(id) AND ScanBorrowedDocumentsParallel on non-projected fields.
+			backend, cleanup, err := openBackend(cfg)
+			if err != nil {
+				t.Fatalf("reopen backend: %v", err)
+			}
+			defer func() { _ = cleanup() }()
+			col, err := collections.NewCollectionManager(backend).OpenCollection(cfg.Collection)
+			if err != nil {
+				t.Fatalf("reopen collection: %v", err)
+			}
+
+			// Verify 1-seek Get(id) returns lossless full JSON.
+			gotDoc, err := col.Get(documentID(1))
+			if err != nil {
+				t.Fatalf("col.Get(1): %v", err)
+			}
+			if !json.Valid(gotDoc) {
+				t.Fatalf("col.Get(1) returned invalid JSON: %q", string(gotDoc))
+			}
+			wantCanonical, err := canonicalJSON([]byte(fixtureLines[0]))
+			if err != nil {
+				t.Fatalf("canonicalJSON fixture[0]: %v", err)
+			}
+			gotCanonical, err := canonicalJSON(gotDoc)
+			if err != nil {
+				t.Fatalf("canonicalJSON gotDoc: %v", err)
+			}
+			if string(gotCanonical) != string(wantCanonical) {
+				t.Fatalf("col.Get(1) mismatch:\ngot:  %s\nwant: %s", gotCanonical, wantCanonical)
+			}
+
+			// Verify ScanBorrowedDocumentsParallel scans non-projected fields (e.g. commit.rev / commit.rkey).
+			var scanned atomic.Int64
+			var withRev atomic.Int64
+			err = col.ScanBorrowedDocumentsParallel(context.Background(), collections.ParallelRowScanOptions{Workers: 2}, func(_ int, next func() (collections.BorrowedDocumentRecord, bool, error)) error {
+				for {
+					rec, ok, err := next()
+					if err != nil || !ok {
+						return err
+					}
+					scanned.Add(1)
+					if gjson.GetBytes(rec.Document, "commit.rev").Exists() {
+						withRev.Add(1)
+					}
+				}
+			})
+			if err != nil {
+				t.Fatalf("ScanBorrowedDocumentsParallel: %v", err)
+			}
+			if int(scanned.Load()) != rows {
+				t.Fatalf("parallel scan rows=%d want %d", scanned.Load(), rows)
+			}
+			if withRev.Load() == 0 {
+				t.Fatalf("expected non-projected field commit.rev in parallel scan")
+			}
+		})
+	}
+}
+
+func TestJ1RowPreparedMicroblocksParallelLoadAndPointReads(t *testing.T) {
+	fixtureDir := filepath.Join("..", "..", "testdata", "bluesky")
+	baseLines := readFixtureLines(t, filepath.Join(fixtureDir, "file_0001.json"))
+	var allLines []string
+	for rep := 0; rep < 10; rep++ {
+		allLines = append(allLines, baseLines...)
+	}
+
+	// Build a 2-file gzipped fixture to exercise parallel multi-file decompression.
+	multiDir := t.TempDir()
+	half := len(allLines) / 2
+	writeGzipLines(t, filepath.Join(multiDir, "file_0001.json.gz"), allLines[:half])
+	writeGzipLines(t, filepath.Join(multiDir, "file_0002.json.gz"), allLines[half:])
+	totalRows := len(allLines)
+
+	// Serial reference run.
+	refCfg, err := parseRunFlags([]string{
+		"-data-dir", multiDir,
+		"-db-dir", t.TempDir(),
+		"-reset",
+		"-scale", "subset",
+		"-rows", itoa(totalRows),
+		"-max-files", "2",
+		"-format", "json",
+		"-storage-layout", "row",
+		"-projection", "full",
+		"-queries", "all",
+		"-batch-size", "16",
+		"-load-workers", "1",
+		"-engine-prepare-depth", "0",
+		"-tries", "1",
+	})
+	if err != nil {
+		t.Fatalf("parseRunFlags ref: %v", err)
+	}
+	refRes, err := runTreeDBBenchmark(refCfg)
+	if err != nil {
+		t.Fatalf("runTreeDBBenchmark ref: %v", err)
+	}
+
+	for _, format := range []string{"json", "template-v1"} {
+		t.Run(format, func(t *testing.T) {
+			cfg, err := parseRunFlags([]string{
+				"-data-dir", multiDir,
+				"-db-dir", t.TempDir(),
+				"-reset",
+				"-scale", "subset",
+				"-rows", itoa(totalRows),
+				"-max-files", "2",
+				"-format", format,
+				"-storage-layout", "row",
+				"-projection", "full",
+				"-queries", "all",
+				"-batch-size", "16",
+				"-engine-prepare-depth", "1",
+				"-load-workers", "2",
+				"-row-microblocks",
+				"-row-microblock-bytes", "32768",
+				"-point-read-samples", "50",
+				"-tries", "1",
+			})
+			if err != nil {
+				t.Fatalf("parseRunFlags %s: %v", format, err)
+			}
+			res, err := runTreeDBBenchmark(cfg)
+			if err != nil {
+				t.Fatalf("runTreeDBBenchmark %s: %v", format, err)
+			}
+			if !res.RowMicroblocks || res.RowMicroblockBytes != 32768 {
+				t.Fatalf("row_microblocks=%v bytes=%d want true/32768", res.RowMicroblocks, res.RowMicroblockBytes)
+			}
+			if res.Load.EnginePreparePath != "prepared" || res.Load.EnginePreparedBatches == 0 || res.Load.EngineCommittedBatches == 0 {
+				t.Fatalf("expected prepared load path for %s, got %+v", format, res.Load)
+			}
+			if res.Load.LoadWorkers != 2 {
+				t.Fatalf("load_workers=%d want 2", res.Load.LoadWorkers)
+			}
+			if res.PointReadSamples != 50 || res.PointReadMeanUS <= 0 || res.PointReadP50US <= 0 || res.PointReadP99US < res.PointReadP50US || res.PointReadOpsPerSec <= 0 {
+				t.Fatalf("unexpected point read metrics for %s: samples=%d mean=%.2f p50=%.2f p99=%.2f ops=%.2f",
+					format, res.PointReadSamples, res.PointReadMeanUS, res.PointReadP50US, res.PointReadP99US, res.PointReadOpsPerSec)
+			}
+			for i := range refRes.Queries {
+				if res.Queries[i].Name != refRes.Queries[i].Name || res.Queries[i].ResultHash != refRes.Queries[i].ResultHash {
+					t.Fatalf("%s query %s hash mismatch: got=%s want=%s", format, refRes.Queries[i].Name, res.Queries[i].ResultHash, refRes.Queries[i].ResultHash)
+				}
+			}
+		})
+	}
+}
+
+func TestJ1LiteralPrefilterParityEscapedJSON(t *testing.T) {
+	docs := []string{
+		// Escaped "create" via \u0063 and newline in text.
+		`{"did":"did:plc:esc1","time_us":1700000000000000,"kind":"commit","commit":{"operation":"\u0063reate","collection":"app.bsky.feed.post","record":{"text":"line1\nline2"}}}`,
+		// Escaped "app.bsky.feed.post" via \u0061.
+		`{"did":"did:plc:esc2","time_us":1700003600000000,"kind":"commit","commit":{"operation":"create","collection":"\u0061pp.bsky.feed.post","record":{"text":"hello\nworld"}}}`,
+		// Escaped "app.bsky.feed.repost" via \u0066.
+		`{"did":"did:plc:esc3","time_us":1700007200000000,"kind":"commit","commit":{"operation":"\u0063reate","collection":"app.bsky.\u0066eed.repost"}}`,
+		// Escaped "app.bsky.feed.like" via \u006c.
+		`{"did":"did:plc:esc4","time_us":1700010800000000,"kind":"commit","commit":{"operation":"create","collection":"app.bsky.feed.\u006cike"}}`,
+		// Normal unescaped matching docs.
+		`{"did":"did:plc:esc1","time_us":1700014400000000,"kind":"commit","commit":{"operation":"create","collection":"app.bsky.feed.post","record":{"text":"plain"}}}`,
+		`{"did":"did:plc:plain2","time_us":1700018000000000,"kind":"commit","commit":{"operation":"create","collection":"app.bsky.graph.follow"}}`,
+		// Non-matching delete & identity docs (fast-rejected by prefilter).
+		`{"did":"did:plc:del1","time_us":1700021600000000,"kind":"commit","commit":{"operation":"delete","collection":"app.bsky.feed.post"}}`,
+		`{"did":"did:plc:id1","time_us":1700025200000000,"kind":"identity"}`,
+	}
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "file_0001.json"), []byte(strings.Join(docs, "\n")+"\n"), 0o644); err != nil {
+		t.Fatalf("write escaped json fixture: %v", err)
+	}
+
+	cfg := runConfig{
+		DataDir:       dir,
+		DBDir:         t.TempDir(),
+		Reset:         true,
+		Scale:         "subset",
+		Rows:          len(docs),
+		MaxFiles:      1,
+		Format:        "json",
+		StorageLayout: storageLayoutRow,
+		Projection:    "full",
+		Queries:       []string{"q1", "q2", "q3", "q4", "q5", "qexpr"},
+		BatchSize:     8,
+		Profile:       "fast",
+		DataRoot:      "fast",
+		Collection:    defaultCollectionName,
+		Checkpoint:    true,
+		Tries:         1,
+	}
+	backend, cleanup, err := openBackend(cfg)
+	if err != nil {
+		t.Fatalf("openBackend: %v", err)
+	}
+	defer func() { _ = cleanup() }()
+	manager := collections.NewCollectionManager(backend)
+	col, err := createCollection(manager, cfg)
+	if err != nil {
+		t.Fatalf("createCollection: %v", err)
+	}
+	if _, err := loadData(col, backend, cfg, []string{filepath.Join(dir, "file_0001.json")}); err != nil {
+		t.Fatalf("loadData: %v", err)
+	}
+	assertRowQueryParity(t, col, cfg, len(docs))
+}
+
+func readFixtureLines(t *testing.T, path string) []string {
+	t.Helper()
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read %s: %v", path, err)
+	}
+	var out []string
+	for _, line := range strings.Split(strings.TrimSpace(string(raw)), "\n") {
+		line = strings.TrimSpace(line)
+		if line != "" {
+			out = append(out, line)
+		}
+	}
+	return out
+}
+
+func writeGzipLines(t *testing.T, path string, lines []string) {
+	t.Helper()
+	f, err := os.Create(path)
+	if err != nil {
+		t.Fatalf("create %s: %v", path, err)
+	}
+	gw := gzip.NewWriter(f)
+	if _, err := gw.Write([]byte(strings.Join(lines, "\n") + "\n")); err != nil {
+		t.Fatalf("write gzip %s: %v", path, err)
+	}
+	if err := gw.Close(); err != nil {
+		t.Fatalf("close gzip %s: %v", path, err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatalf("close file %s: %v", path, err)
+	}
+}
+
+func itoa(n int) string {
+	return json.Number(strings.TrimSpace(string(mustMarshalInt(n)))).String()
+}
+
+func mustMarshalInt(n int) []byte {
+	b, _ := json.Marshal(n)
+	return b
+}

@@ -38,38 +38,43 @@ const (
 )
 
 type runConfig struct {
-	DataDir                 string
-	DBDir                   string
-	Out                     string
-	Reset                   bool
-	Scale                   string
-	Rows                    int
-	MaxFiles                int
-	Format                  string
-	StorageLayout           string
-	QueryMode               string
-	MetadataMode            string
-	RetainedPayloadEncoding string
-	Projection              string
-	Queries                 []string
-	BatchSize               int
-	LoadPipelineDepth       int
-	LoadReaders             int
-	EnginePrepareDepth      int
-	EnginePrepareMaxBytes   int64
-	Profile                 string
-	LoadProfileDir          string
-	PrepareProfileDir       string
-	QueryProfileDir         string
-	DataRoot                string
-	Collection              string
-	Checkpoint              bool
-	CompactAfterLoad        bool
-	CompactBatchSize        int
-	ValidateReconstruction  bool
-	AllowErrors             bool
-	Tries                   int
-	Progress                bool
+	DataDir                    string
+	DBDir                      string
+	Out                        string
+	Reset                      bool
+	Scale                      string
+	Rows                       int
+	MaxFiles                   int
+	Format                     string
+	StorageLayout              string
+	QueryMode                  string
+	MetadataMode               string
+	RetainedPayloadEncoding    string
+	Projection                 string
+	Queries                    []string
+	BatchSize                  int
+	LoadPipelineDepth          int
+	LoadReaders                int
+	LoadWorkers                int
+	EnginePrepareDepth         int
+	EnginePrepareMaxBytes      int64
+	RowMicroblocks             bool
+	RowMicroblockBytes         int
+	PointReadSamples           int
+	QueryReadyMaxInFlightBytes int64
+	Profile                    string
+	LoadProfileDir             string
+	PrepareProfileDir          string
+	QueryProfileDir            string
+	DataRoot                   string
+	Collection                 string
+	Checkpoint                 bool
+	CompactAfterLoad           bool
+	CompactBatchSize           int
+	ValidateReconstruction     bool
+	AllowErrors                bool
+	Tries                      int
+	Progress                   bool
 }
 
 type runResult struct {
@@ -112,6 +117,13 @@ type runResult struct {
 	QueryReadyPrepareSec          float64                                       `json:"query_ready_prepare_seconds,omitempty"`
 	PrepareProfile                *phaseProfileFiles                            `json:"prepare_profile,omitempty"`
 	IngestToQueryReadySec         float64                                       `json:"ingest_to_query_ready_seconds,omitempty"`
+	RowMicroblocks                bool                                          `json:"row_microblocks,omitempty"`
+	RowMicroblockBytes            int                                           `json:"row_microblock_bytes,omitempty"`
+	PointReadSamples              int                                           `json:"point_read_samples,omitempty"`
+	PointReadMeanUS               float64                                       `json:"point_read_mean_us,omitempty"`
+	PointReadP50US                float64                                       `json:"point_read_p50_us,omitempty"`
+	PointReadP99US                float64                                       `json:"point_read_p99_us,omitempty"`
+	PointReadOpsPerSec            float64                                       `json:"point_read_ops_per_sec,omitempty"`
 	Queries                       []queryRun                                    `json:"queries"`
 	Command                       []string                                      `json:"command,omitempty"`
 	Notes                         []string                                      `json:"notes,omitempty"`
@@ -126,6 +138,7 @@ type loadResult struct {
 	GenerationSec                      float64            `json:"generation_seconds"`
 	InsertSec                          float64            `json:"insert_seconds"`
 	PipelineDepth                      int                `json:"pipeline_depth"`
+	LoadWorkers                        int                `json:"load_workers,omitempty"`
 	EnginePrepareDepth                 int                `json:"engine_prepare_depth"`
 	EnginePreparePath                  string             `json:"engine_prepare_path"`
 	EngineFallbackReason               string             `json:"engine_fallback_reason,omitempty"`
@@ -284,8 +297,10 @@ func parseRunFlags(args []string) (runConfig, error) {
 		BatchSize:             defaultBatchSize,
 		LoadPipelineDepth:     1,
 		LoadReaders:           1,
+		LoadWorkers:           0,
 		EnginePrepareDepth:    1,
 		EnginePrepareMaxBytes: 9 << 29,
+		RowMicroblockBytes:    32768,
 		Profile:               "fast",
 		DataRoot:              "fast",
 		Collection:            defaultCollectionName,
@@ -305,8 +320,8 @@ func parseRunFlags(args []string) (runConfig, error) {
 	fs.StringVar(&cfg.Scale, "scale", cfg.Scale, "Scale label: subset, 1m, 10m, 100m, 1000m")
 	fs.IntVar(&cfg.Rows, "rows", 0, "Maximum rows to load; defaults from -scale")
 	fs.IntVar(&cfg.MaxFiles, "max-files", 0, "Maximum input files to read; defaults from -scale")
-	fs.StringVar(&cfg.Format, "format", cfg.Format, "TreeDB collection format: json or template-v1")
-	fs.StringVar(&cfg.StorageLayout, "storage-layout", cfg.StorageLayout, "TreeDB storage layout: row, column-store, column-store-prepared, or column-store-prepared-metadata")
+	fs.StringVar(&cfg.Format, "format", cfg.Format, "TreeDB collection format: json, template-v1, or bson")
+	fs.StringVar(&cfg.StorageLayout, "storage-layout", cfg.StorageLayout, "TreeDB storage layout: row, column-store, column-store-prepared, column-store-prepared-metadata, column-store-full, column-store-full-prepared, or hybrid-row-column-prepared")
 	fs.StringVar(&cfg.QueryMode, "query-mode", cfg.QueryMode, "Query timing mode: one_shot_end_to_end, first_touch_after_open, cold_per_query (requires -tries 1), session_rounds, or hot_prepared_run")
 	fs.StringVar(&cfg.MetadataMode, "metadata-mode", cfg.MetadataMode, "Column-store metadata mode: auto_aggregate_metadata or no_aggregate_metadata")
 	fs.StringVar(&cfg.RetainedPayloadEncoding, "column-store-retained-payload-encoding", os.Getenv(envColumnStoreRetainedPayloadEncoding), "Retained-payload encoding override for full-data column-store non-column retained payloads (default/template-v1,json,semantic-stream-v1). Can also be set with "+envColumnStoreRetainedPayloadEncoding)
@@ -315,8 +330,13 @@ func parseRunFlags(args []string) (runConfig, error) {
 	fs.IntVar(&cfg.BatchSize, "batch-size", cfg.BatchSize, "Documents per InsertBatch")
 	fs.IntVar(&cfg.LoadPipelineDepth, "load-pipeline-depth", cfg.LoadPipelineDepth, "Prepared load batches queued ahead of InsertBatch; 0 preserves serial loading")
 	fs.IntVar(&cfg.LoadReaders, "load-readers", cfg.LoadReaders, "Parallel input file decompression/validation readers (1=serial, >1=parallel ordered)")
+	fs.IntVar(&cfg.LoadWorkers, "load-workers", cfg.LoadWorkers, "Parallel input file decompression/parse workers (0=auto min(GOMAXPROCS,len(files)), 1=serial)")
 	fs.IntVar(&cfg.EnginePrepareDepth, "engine-prepare-depth", cfg.EnginePrepareDepth, "Engine batches prepared ahead of ordered commit (0 or 1)")
 	fs.Int64Var(&cfg.EnginePrepareMaxBytes, "engine-prepare-max-bytes", cfg.EnginePrepareMaxBytes, "Total in-flight source, prepared batch, and ordered-commit reservation bytes")
+	fs.BoolVar(&cfg.RowMicroblocks, "row-microblocks", cfg.RowMicroblocks, "Configure packed grouped value-log row micro-blocks with pointer-only B+Tree leaves")
+	fs.IntVar(&cfg.RowMicroblockBytes, "row-microblock-bytes", cfg.RowMicroblockBytes, "Target compressed byte size per packed row micro-block when -row-microblocks is enabled")
+	fs.IntVar(&cfg.PointReadSamples, "point-read-samples", cfg.PointReadSamples, "Number of deterministic live document IDs to benchmark via Collection.Get after queries finish (0=disabled)")
+	fs.Int64Var(&cfg.QueryReadyMaxInFlightBytes, "query-ready-max-in-flight-bytes", cfg.QueryReadyMaxInFlightBytes, "Memory bound for PrepareQueryReadyColumnGeneration in bytes (0=engine default)")
 	fs.StringVar(&cfg.Profile, "profile", cfg.Profile, "TreeDB profile: fast, wal_on_fast, durable, bench")
 	fs.StringVar(&cfg.LoadProfileDir, "load-profile-dir", "", "Directory for load-phase CPU and delta allocs pprof artifacts; disabled when empty")
 	fs.StringVar(&cfg.PrepareProfileDir, "prepare-profile-dir", "", "Directory for query-ready preparation CPU and delta allocs pprof artifacts; disabled when empty")
@@ -381,6 +401,18 @@ func parseRunFlags(args []string) (runConfig, error) {
 	if cfg.LoadPipelineDepth < 0 {
 		return cfg, errors.New("-load-pipeline-depth must be non-negative")
 	}
+	if cfg.LoadWorkers < 0 {
+		return cfg, errors.New("-load-workers must be non-negative")
+	}
+	if cfg.RowMicroblockBytes <= 0 {
+		return cfg, errors.New("-row-microblock-bytes must be positive")
+	}
+	if cfg.PointReadSamples < 0 {
+		return cfg, errors.New("-point-read-samples must be non-negative")
+	}
+	if cfg.QueryReadyMaxInFlightBytes < 0 {
+		return cfg, errors.New("-query-ready-max-in-flight-bytes must be non-negative")
+	}
 	if cfg.EnginePrepareDepth < 0 || cfg.EnginePrepareDepth > 1 {
 		return cfg, errors.New("-engine-prepare-depth requires 0 or 1")
 	}
@@ -410,7 +442,7 @@ func parseRunFlags(args []string) (runConfig, error) {
 			return cfg, err
 		}
 	}
-	if enginePreparationTargetConfig(cfg) {
+	if isFullPreparedColumnStoreLayout(cfg.StorageLayout) && enginePreparationTargetConfig(cfg) {
 		if cfg.EnginePrepareMaxBytes <= 0 || cfg.LoadPipelineDepth > 1 || cfg.EnginePrepareDepth == 1 && cfg.LoadPipelineDepth != 1 {
 			return cfg, errors.New("target engine preparation requires a positive byte limit, input depth at most 1, and input depth 1 when engine depth is 1")
 		}
@@ -446,8 +478,8 @@ func runTreeDBBenchmarkWithOpener(cfg runConfig, open backendOpener) (runResult,
 	if err := validateQueryModeAttempts(cfg.QueryMode, cfg.Tries); err != nil {
 		return runResult{}, err
 	}
-	if cfg.QueryMode == queryModeFirstTouchAfterOpen && cfg.StorageLayout == storageLayoutColumnStoreFullPrepared {
-		return runResult{}, errors.New("-query-mode first_touch_after_open is unsupported for column-store-full-prepared because query-ready generation preparation touches the reopened state before execution; use one_shot_end_to_end")
+	if cfg.QueryMode == queryModeFirstTouchAfterOpen && isFullPreparedColumnStoreLayout(cfg.StorageLayout) {
+		return runResult{}, fmt.Errorf("-query-mode first_touch_after_open is unsupported for %s because query-ready generation preparation touches the reopened state before execution; use one_shot_end_to_end", cfg.StorageLayout)
 	}
 	dataDir, err := expandPath(cfg.DataDir)
 	if err != nil {
@@ -539,7 +571,7 @@ func runTreeDBBenchmarkWithOpener(cfg runConfig, open backendOpener) (runResult,
 		compaction = &compact
 	}
 	var reopenBeforePrepSec float64
-	if cfg.QueryMode == queryModeFirstTouchAfterOpen || cfg.StorageLayout == storageLayoutColumnStoreFullPrepared {
+	if cfg.QueryMode == queryModeFirstTouchAfterOpen || isFullPreparedColumnStoreLayout(cfg.StorageLayout) {
 		reopenBeforePrepStart := time.Now()
 		closeBackend := cleanup
 		if err := closeBackend(); err != nil {
@@ -563,13 +595,15 @@ func runTreeDBBenchmarkWithOpener(cfg runConfig, open backendOpener) (runResult,
 	var queryReadyFiles *collections.QueryReadyColumnGenerationFiles
 	var queryReadyPrepareSec float64
 	var prepareProfileFiles *phaseProfileFiles
-	if cfg.StorageLayout == storageLayoutColumnStoreFullPrepared {
+	if isFullPreparedColumnStoreLayout(cfg.StorageLayout) {
 		prepProf, profErr := startPhaseProfile(cfg.PrepareProfileDir, "prepare")
 		if profErr != nil {
 			return runResult{}, profErr
 		}
 		prepStart := time.Now()
-		queryReadyPreparation, err = collection.PrepareQueryReadyColumnGeneration(context.Background(), collections.QueryReadyColumnPreparationOptions{})
+		queryReadyPreparation, err = collection.PrepareQueryReadyColumnGeneration(context.Background(), collections.QueryReadyColumnPreparationOptions{
+			MaxInFlightBytes: cfg.QueryReadyMaxInFlightBytes,
+		})
 		queryReadyPrepareSec = seconds(time.Since(prepStart))
 		if prepProf != nil {
 			pf, stopErr := prepProf.Stop(cfg.PrepareProfileDir, "prepare")
@@ -615,6 +649,13 @@ func runTreeDBBenchmarkWithOpener(cfg runConfig, open backendOpener) (runResult,
 	}
 	if err != nil {
 		return runResult{}, err
+	}
+	var pointReads pointReadResult
+	if cfg.PointReadSamples > 0 && load.Rows > 0 {
+		pointReads, err = runPointReadBenchmark(reopenForQuery, cfg, load.Rows)
+		if err != nil {
+			return runResult{}, err
+		}
 	}
 	var reconstruction *reconstructionResult
 	if cfg.ValidateReconstruction {
@@ -667,10 +708,22 @@ func runTreeDBBenchmarkWithOpener(cfg runConfig, open backendOpener) (runResult,
 		Storage:                       storage,
 		Compaction:                    compaction,
 		Reconstruction:                reconstruction,
-		Queries:                       queryResults,
-		QueryReadyPreparation:         queryReadyPreparationStats,
-		QueryReadyPrepareSec:          queryReadyPrepareSec,
-		PrepareProfile:                prepareProfileFiles,
+		RowMicroblocks:                cfg.RowMicroblocks,
+		RowMicroblockBytes: func() int {
+			if cfg.RowMicroblocks {
+				return cfg.RowMicroblockBytes
+			}
+			return 0
+		}(),
+		PointReadSamples:      pointReads.Samples,
+		PointReadMeanUS:       pointReads.MeanUS,
+		PointReadP50US:        pointReads.P50US,
+		PointReadP99US:        pointReads.P99US,
+		PointReadOpsPerSec:    pointReads.OpsPerSec,
+		Queries:               queryResults,
+		QueryReadyPreparation: queryReadyPreparationStats,
+		QueryReadyPrepareSec:  queryReadyPrepareSec,
+		PrepareProfile:        prepareProfileFiles,
 		IngestToQueryReadySec: load.WallSec + func() float64 {
 			if compaction != nil {
 				return compaction.WallSec
@@ -821,6 +874,9 @@ func openBackend(cfg runConfig) (*backenddb.DB, func() error, error) {
 		// pre-writing a partial config.
 		treedb.ApplyProfile(&opts, treedb.ProfileCommandWALDurable)
 	}
+	if cfg.RowMicroblocks {
+		collections.ConfigureRowGroupValueLog(&opts.ValueLog, cfg.RowMicroblockBytes)
+	}
 	return treedb.OpenBackendWithCachedLeafLog(opts)
 }
 
@@ -860,11 +916,19 @@ func createCollection(manager *collections.CollectionManager, cfg runConfig) (*c
 }
 
 func enginePreparationTargetConfig(cfg runConfig) bool {
-	if cfg.StorageLayout != storageLayoutColumnStoreFullPrepared {
-		return false
+	switch cfg.StorageLayout {
+	case storageLayoutColumnStoreFullPrepared:
+		encoding, _ := columnStoreRetainedPayloadEncodingStatus(cfg)
+		return encoding == string(collections.ColumnRetainedPayloadEncodingSemanticStreamV1)
+	case storageLayoutHybridRowColumnPrepared:
+		return cfg.Projection == "full" && cfg.Format == "json"
+	case storageLayoutRow:
+		switch cfg.Format {
+		case "json", "template-v1", "bson":
+			return true
+		}
 	}
-	encoding, _ := columnStoreRetainedPayloadEncodingStatus(cfg)
-	return encoding == string(collections.ColumnRetainedPayloadEncodingSemanticStreamV1)
+	return false
 }
 
 func loadData(collection *collections.Collection, backend *backenddb.DB, cfg runConfig, files []string) (loadResult, error) {
@@ -875,8 +939,12 @@ func loadData(collection *collections.Collection, backend *backenddb.DB, cfg run
 	retainedEncoding, _ := collections.ColumnRetainedPayloadEncodingStatus(collection.Meta().Options.ColumnStore)
 	// Direct programmatic configs with an unset limit keep the historical
 	// ordinary path. Parsed target CLI configs require a positive limit.
-	engineTarget := cfg.StorageLayout == storageLayoutColumnStoreFullPrepared && cfg.Projection == "full" && format == collections.DocumentFormatJSON &&
-		retainedEncoding == string(collections.ColumnRetainedPayloadEncodingSemanticStreamV1) && cfg.EnginePrepareMaxBytes > 0
+	engineTarget := cfg.EnginePrepareMaxBytes > 0 &&
+		((cfg.StorageLayout == storageLayoutColumnStoreFullPrepared && cfg.Projection == "full" && format == collections.DocumentFormatJSON &&
+			retainedEncoding == string(collections.ColumnRetainedPayloadEncodingSemanticStreamV1)) ||
+			(cfg.StorageLayout == storageLayoutHybridRowColumnPrepared && cfg.Projection == "full" && format == collections.DocumentFormatJSON) ||
+			(cfg.StorageLayout == storageLayoutRow && cfg.LoadPipelineDepth > 0 &&
+				(format == collections.DocumentFormatJSON || format == collections.DocumentFormatTemplateV1 || format == collections.DocumentFormatBSON)))
 	const preparedSourceScratchReserve = 2 << 20 // Scanner token and gzip/buffered-reader scratch.
 	const preparedIdleScratchReserve = 32 << 20  // TreeDB retained raw-block pool: four 8 MiB slots.
 	const preparedSourceBatchCeiling = 10 << 20
@@ -1114,95 +1182,117 @@ func loadData(collection *collections.Collection, backend *backenddb.DB, cfg run
 			return nil
 		}
 
-		var parallelChans []chan parsedLineChunk
-		var stopParallel func()
+		effectiveLoadWorkers := cfg.LoadWorkers
+		if effectiveLoadWorkers <= 0 {
+			if cfg.LoadReaders > 1 {
+				effectiveLoadWorkers = cfg.LoadReaders
+			} else if len(files) > 1 {
+				effectiveLoadWorkers = min(runtime.GOMAXPROCS(0), len(files))
+			} else {
+				effectiveLoadWorkers = 1
+			}
+		}
+		if len(files) > 0 && effectiveLoadWorkers > len(files) {
+			effectiveLoadWorkers = len(files)
+		}
+		if effectiveLoadWorkers < 1 {
+			effectiveLoadWorkers = 1
+		}
+		if engineTarget && cfg.EnginePrepareMaxBytes > 0 && cfg.EnginePrepareMaxBytes < 64<<20 {
+			effectiveLoadWorkers = 1
+		}
+		out.LoadWorkers = effectiveLoadWorkers
+
 		maxInputLineBytes := 1 << 30
 		if engineTarget {
 			maxInputLineBytes = 1 << 20
 		}
-		if cfg.LoadReaders > 1 && len(files) > 1 && !(engineTarget && cfg.EnginePrepareMaxBytes > 0) {
-			parallelChans, stopParallel = startParallelFileReaders(ctx, files, maxInputLineBytes, cfg.LoadReaders)
+
+		processLine := func(raw []byte, prevalidated bool, isValid bool) error {
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			default:
+			}
+			if targetReached() {
+				return errStopScan
+			}
+			out.InputRows++
+			if !prevalidated {
+				isValid = json.Valid(raw)
+			}
+			if !isValid {
+				if cfg.AllowErrors {
+					out.SkippedInvalidJSONRows++
+					return nil
+				}
+				return fmt.Errorf("invalid source JSON input row %d", out.InputRows)
+			}
+			if err := ensureBatchBuffers(); err != nil {
+				return err
+			}
+			if engineTarget {
+				if len(raw) > 128<<10 {
+					return fmt.Errorf("%w: document at input row %d exceeds prepared 128 KiB limit", collections.ErrPreparedInsertResourceLimit, out.InputRows)
+				}
+				// The full projection clones this source row. Check the request
+				// and outer slice capacities before the clone can allocate.
+				outerBytes := int64(cap(ids)+cap(docs)) * 24
+				needed := outerBytes + logicalBytes + int64(len(raw)) + 8
+				if needed > currentReservation {
+					if needed > engineReservation.limit {
+						return fmt.Errorf("%w: source batch needs %d bytes before input row %d, limit %d", collections.ErrPreparedInsertResourceLimit, needed, out.InputRows, engineReservation.limit)
+					}
+					creditWaitStart := time.Now()
+					err := engineReservation.acquire(ctx, needed-currentReservation)
+					elapsed := int64(time.Since(creditWaitStart))
+					producerCreditWait.Add(elapsed)
+					producerSourceCreditWait.Add(elapsed)
+					if err != nil {
+						return err
+					}
+					currentReservation = needed
+				}
+				if logicalBytes+int64(len(raw)+8) > sourceBatchCeiling {
+					return fmt.Errorf("%w: prepared source batch exceeds %d bytes at input row %d", collections.ErrPreparedInsertResourceLimit, sourceBatchCeiling, out.InputRows)
+				}
+			}
+			if sourceHasher != nil {
+				if err := sourceHasher.Add(raw); err != nil {
+					return fmt.Errorf("hash source JSON input row %d: %w", out.InputRows, err)
+				}
+			}
+			genStart := time.Now()
+			doc, err := buildDocumentForTarget(raw, format, cfg.Projection, cfg.StorageLayout, engineTarget, &encoder)
+			if err != nil {
+				return fmt.Errorf("build document input row %d: %w", out.InputRows, err)
+			}
+			id := documentID(uint64(out.Rows + 1))
+			generationElapsed += time.Since(genStart)
+			ids = append(ids, id)
+			docs = append(docs, doc)
+			logicalBytes += int64(len(id) + len(doc))
+			out.Rows++
+			if len(ids) >= cfg.BatchSize {
+				if err := emitBatch(); err != nil {
+					return err
+				}
+			}
+			if cfg.Progress && time.Since(lastProgress) >= time.Second {
+				fmt.Fprintf(os.Stderr, "loaded %d/%d rows into %s\n", out.Rows, cfg.Rows, cfg.DBDir)
+				lastProgress = time.Now()
+			}
+			return nil
+		}
+		var parallelChans []chan parsedLineChunk
+		var stopParallel func()
+		if effectiveLoadWorkers > 1 && len(files) > 1 {
+			parallelChans, stopParallel = startParallelFileReaders(ctx, files, maxInputLineBytes, effectiveLoadWorkers)
 			defer stopParallel()
 		}
 		for fileIdx, path := range files {
 			if targetReached() {
 				break
-			}
-			processLine := func(raw []byte, prevalidated bool, isValid bool) error {
-				select {
-				case <-ctx.Done():
-					return ctx.Err()
-				default:
-				}
-				if targetReached() {
-					return errStopScan
-				}
-				out.InputRows++
-				if !prevalidated {
-					isValid = json.Valid(raw)
-				}
-				if !isValid {
-					if cfg.AllowErrors {
-						out.SkippedInvalidJSONRows++
-						return nil
-					}
-					return fmt.Errorf("invalid source JSON input row %d", out.InputRows)
-				}
-				if err := ensureBatchBuffers(); err != nil {
-					return err
-				}
-				if engineTarget {
-					if len(raw) > 128<<10 {
-						return fmt.Errorf("%w: document at input row %d exceeds prepared 128 KiB limit", collections.ErrPreparedInsertResourceLimit, out.InputRows)
-					}
-					// The full projection clones this source row. Check the request
-					// and outer slice capacities before the clone can allocate.
-					outerBytes := int64(cap(ids)+cap(docs)) * 24
-					needed := outerBytes + logicalBytes + int64(len(raw)) + 8
-					if needed > currentReservation {
-						if needed > engineReservation.limit {
-							return fmt.Errorf("%w: source batch needs %d bytes before input row %d, limit %d", collections.ErrPreparedInsertResourceLimit, needed, out.InputRows, engineReservation.limit)
-						}
-						creditWaitStart := time.Now()
-						err := engineReservation.acquire(ctx, needed-currentReservation)
-						elapsed := int64(time.Since(creditWaitStart))
-						producerCreditWait.Add(elapsed)
-						producerSourceCreditWait.Add(elapsed)
-						if err != nil {
-							return err
-						}
-						currentReservation = needed
-					}
-					if logicalBytes+int64(len(raw)+8) > sourceBatchCeiling {
-						return fmt.Errorf("%w: prepared source batch exceeds %d bytes at input row %d", collections.ErrPreparedInsertResourceLimit, sourceBatchCeiling, out.InputRows)
-					}
-				}
-				if sourceHasher != nil {
-					if err := sourceHasher.Add(raw); err != nil {
-						return fmt.Errorf("hash source JSON input row %d: %w", out.InputRows, err)
-					}
-				}
-				genStart := time.Now()
-				doc, err := buildDocument(raw, format, cfg.Projection, cfg.StorageLayout, &encoder)
-				if err != nil {
-					return fmt.Errorf("build document input row %d: %w", out.InputRows, err)
-				}
-				id := documentID(uint64(out.Rows + 1))
-				generationElapsed += time.Since(genStart)
-				ids = append(ids, id)
-				docs = append(docs, doc)
-				logicalBytes += int64(len(id) + len(doc))
-				out.Rows++
-				if len(ids) >= cfg.BatchSize {
-					if err := emitBatch(); err != nil {
-						return err
-					}
-				}
-				if cfg.Progress && time.Since(lastProgress) >= time.Second {
-					fmt.Fprintf(os.Stderr, "loaded %d/%d rows into %s\n", out.Rows, cfg.Rows, cfg.DBDir)
-					lastProgress = time.Now()
-				}
-				return nil
 			}
 			var readBytes, compressedBytes int64
 			var err error
@@ -1585,20 +1675,26 @@ func (r *countingReader) Read(p []byte) (int, error) {
 }
 
 func buildDocument(raw []byte, format collections.DocumentFormat, projection, storageLayout string, encoder *collections.TemplateV1Encoder) ([]byte, error) {
+	return buildDocumentForTarget(raw, format, projection, storageLayout, false, encoder)
+}
+
+func buildDocumentForTarget(raw []byte, format collections.DocumentFormat, projection, storageLayout string, engineTarget bool, encoder *collections.TemplateV1Encoder) ([]byte, error) {
 	if projection == "full" {
+		if engineTarget || isFullPreparedColumnStoreLayout(storageLayout) {
+			// Source credit is acquired before this clone using len(raw).
+			// make with an explicit length gives the charged target lane an
+			// exact-capacity backing, unlike bytes.Clone's append growth.
+			// For row template-v1 prepared batches, PrepareInsertBatchOwned
+			// encodes raw JSON to template-v1 in parallel across workers.
+			doc := make([]byte, len(raw))
+			copy(doc, raw)
+			return doc, nil
+		}
 		if format == collections.DocumentFormatTemplateV1 {
 			if encoder != nil {
 				return encoder.EncodeDocumentJSON(raw)
 			}
 			return collections.EncodeTemplateV1DocumentJSON(raw)
-		}
-		if storageLayout == storageLayoutColumnStoreFullPrepared {
-			// Source credit is acquired before this clone using len(raw).
-			// make with an explicit length gives the charged target lane an
-			// exact-capacity backing, unlike bytes.Clone's append growth.
-			doc := make([]byte, len(raw))
-			copy(doc, raw)
-			return doc, nil
 		}
 		return bytes.Clone(raw), nil
 	}
@@ -1610,14 +1706,20 @@ func buildDocument(raw []byte, format collections.DocumentFormat, projection, st
 	if isColumnStoreLayout(storageLayout) {
 		applyColumnStoreQueryMask(&extracted, projection, storageLayout)
 	}
-	if format == collections.DocumentFormatTemplateV1 {
+	if format == collections.DocumentFormatTemplateV1 && !engineTarget {
 		if encoder == nil {
 			encoder = &collections.TemplateV1Encoder{}
 		}
 		names, values := extracted.templateValues(fields)
 		return encoder.EncodeDocument(names, values)
 	}
-	return extracted.minimalJSON(fields), nil
+	minimal := extracted.minimalJSON(fields)
+	if engineTarget {
+		doc := make([]byte, len(minimal))
+		copy(doc, minimal)
+		return doc, nil
+	}
+	return minimal, nil
 }
 
 type extractedFields struct {
@@ -1749,6 +1851,8 @@ func collectionFormat(raw string) (collections.DocumentFormat, error) {
 		return collections.DocumentFormatJSON, nil
 	case "template-v1":
 		return collections.DocumentFormatTemplateV1, nil
+	case "bson":
+		return collections.DocumentFormatBSON, nil
 	default:
 		return "", fmt.Errorf("unsupported -format %q", raw)
 	}
@@ -1781,6 +1885,9 @@ func treeDBDataShape(cfg runConfig) string {
 func columnStoreRetainedPayloadPolicy(cfg runConfig) string {
 	if !isColumnStoreLayout(cfg.StorageLayout) {
 		return ""
+	}
+	if cfg.StorageLayout == storageLayoutHybridRowColumnPrepared {
+		return string(collections.ColumnRetainedPayloadFull)
 	}
 	if isFullDataColumnStoreLayout(cfg.StorageLayout) {
 		return string(collections.ColumnRetainedPayloadNonColumn)
@@ -1836,6 +1943,8 @@ func parseProfile(raw string) (treedb.Profile, error) {
 		return treedb.ProfileWALOnFast, nil
 	case "durable":
 		return treedb.ProfileDurable, nil
+	case "command_wal_durable", "command-wal-durable":
+		return treedb.ProfileCommandWALDurable, nil
 	case "bench":
 		return treedb.ProfileBench, nil
 	default:
@@ -2248,4 +2357,79 @@ func hashRows(rows any) (string, error) {
 
 func seconds(d time.Duration) float64 {
 	return d.Seconds()
+}
+
+type pointReadResult struct {
+	Samples   int
+	MeanUS    float64
+	P50US     float64
+	P99US     float64
+	OpsPerSec float64
+}
+
+func runPointReadBenchmark(reopen coldReopenFunc, cfg runConfig, rows int) (pointReadResult, error) {
+	n := cfg.PointReadSamples
+	if n <= 0 || rows <= 0 {
+		return pointReadResult{}, nil
+	}
+	col, _, err := reopen()
+	if err != nil {
+		return pointReadResult{}, fmt.Errorf("point-read reopen: %w", err)
+	}
+	format, err := collectionFormat(cfg.Format)
+	if err != nil {
+		return pointReadResult{}, err
+	}
+	var mat *collections.StoredDocumentJSONMaterializer
+	if format == collections.DocumentFormatTemplateV1 {
+		mat, err = col.NewStoredDocumentJSONMaterializer()
+		if err != nil {
+			return pointReadResult{}, fmt.Errorf("point-read materializer: %w", err)
+		}
+		defer func() { _ = mat.Close() }()
+	}
+	latencies := make([]time.Duration, n)
+	var total time.Duration
+	for i := 0; i < n; i++ {
+		rowNum := (uint64(i)*uint64(rows))/uint64(n) + 1
+		id := documentID(rowNum)
+		t0 := time.Now()
+		doc, err := col.Get(id)
+		elapsed := time.Since(t0)
+		if err != nil {
+			return pointReadResult{}, fmt.Errorf("point-read Get(row=%d): %w", rowNum, err)
+		}
+		if len(doc) == 0 {
+			return pointReadResult{}, fmt.Errorf("point-read Get(row=%d): empty document", rowNum)
+		}
+		checkDoc := doc
+		if format == collections.DocumentFormatTemplateV1 && !json.Valid(checkDoc) {
+			checkDoc, err = mat.StoredDocumentJSON(doc)
+			if err != nil {
+				return pointReadResult{}, fmt.Errorf("point-read materialize(row=%d): %w", rowNum, err)
+			}
+		}
+		if format != collections.DocumentFormatBSON && !json.Valid(checkDoc) {
+			return pointReadResult{}, fmt.Errorf("point-read Get(row=%d): invalid JSON", rowNum)
+		}
+		latencies[i] = elapsed
+		total += elapsed
+	}
+	sort.Slice(latencies, func(i, j int) bool { return latencies[i] < latencies[j] })
+	p50Idx := (n - 1) * 50 / 100
+	p99Idx := (n - 1) * 99 / 100
+	meanUS := float64(total.Nanoseconds()) / float64(n) / 1000.0
+	p50US := float64(latencies[p50Idx].Nanoseconds()) / 1000.0
+	p99US := float64(latencies[p99Idx].Nanoseconds()) / 1000.0
+	var opsPerSec float64
+	if total > 0 {
+		opsPerSec = float64(n) / total.Seconds()
+	}
+	return pointReadResult{
+		Samples:   n,
+		MeanUS:    meanUS,
+		P50US:     p50US,
+		P99US:     p99US,
+		OpsPerSec: opsPerSec,
+	}, nil
 }
