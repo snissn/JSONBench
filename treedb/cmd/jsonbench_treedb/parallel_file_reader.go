@@ -7,6 +7,13 @@ import (
 	"sync"
 )
 
+const (
+	parallelReaderChanBuffer        = 2
+	parallelReaderChunkReserveBytes = 3 << 20 // 2 MiB slab + 4000*(4+1) metadata + line overshoot headroom
+	parallelReaderScratchPerWorker  = 1 << 20 // gzip + bufio scanner scratch per active file reader
+	parallelReaderBytesPerWorker    = int64(parallelReaderChanBuffer+1)*parallelReaderChunkReserveBytes + parallelReaderScratchPerWorker
+)
+
 type parsedLineChunk struct {
 	slab  []byte
 	lens  []uint32
@@ -17,10 +24,18 @@ type parsedLineChunk struct {
 	compB int64
 }
 
-func startParallelFileReaders(ctx context.Context, files []string, maxInputLineBytes, readers int) ([]chan parsedLineChunk, func()) {
+// startParallelFileReaders decompresses and validates input files concurrently
+// across at most readers active files at a time. Callers must invoke
+// releaseFile after finishing each file channel so the bounded semaphore keeps
+// total live in-progress + queued reader buffers strictly <= readers *
+// parallelReaderBytesPerWorker with no deadlock risk.
+func startParallelFileReaders(ctx context.Context, files []string, maxInputLineBytes, readers int) ([]chan parsedLineChunk, func(), func()) {
+	if readers < 1 {
+		readers = 1
+	}
 	chans := make([]chan parsedLineChunk, len(files))
 	for i := range chans {
-		chans[i] = make(chan parsedLineChunk, 4)
+		chans[i] = make(chan parsedLineChunk, parallelReaderChanBuffer)
 	}
 	subCtx, cancel := context.WithCancel(ctx)
 	sem := make(chan struct{}, readers)
@@ -39,7 +54,6 @@ func startParallelFileReaders(ctx context.Context, files []string, maxInputLineB
 			fileWG.Add(1)
 			go func(idx int, filePath string) {
 				defer fileWG.Done()
-				defer func() { <-sem }()
 				defer close(chans[idx])
 				var fileCompBytes int64
 				if st, statErr := os.Stat(filePath); statErr == nil {
@@ -102,6 +116,12 @@ func startParallelFileReaders(ctx context.Context, files []string, maxInputLineB
 		}
 		fileWG.Wait()
 	}()
+	releaseFile := func() {
+		select {
+		case <-sem:
+		default:
+		}
+	}
 	cleanup := func() {
 		cancel()
 		for _, ch := range chans {
@@ -110,5 +130,5 @@ func startParallelFileReaders(ctx context.Context, files []string, maxInputLineB
 		}
 		wg.Wait()
 	}
-	return chans, cleanup
+	return chans, releaseFile, cleanup
 }

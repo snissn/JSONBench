@@ -948,7 +948,25 @@ func loadData(collection *collections.Collection, backend *backenddb.DB, cfg run
 	const preparedSourceScratchReserve = 2 << 20 // Scanner token and gzip/buffered-reader scratch.
 	const preparedIdleScratchReserve = 32 << 20  // TreeDB retained raw-block pool: four 8 MiB slots.
 	const preparedSourceBatchCeiling = 10 << 20
+	effectiveLoadWorkers := cfg.LoadWorkers
+	if effectiveLoadWorkers <= 0 {
+		if cfg.LoadReaders > 1 {
+			effectiveLoadWorkers = cfg.LoadReaders
+		} else if len(files) > 1 {
+			effectiveLoadWorkers = min(runtime.GOMAXPROCS(0), len(files))
+		} else {
+			effectiveLoadWorkers = 1
+		}
+	}
+	if len(files) > 0 && effectiveLoadWorkers > len(files) {
+		effectiveLoadWorkers = len(files)
+	}
+	if effectiveLoadWorkers < 1 {
+		effectiveLoadWorkers = 1
+	}
+
 	var sourceBatchCeiling, sourceSlotBytes int64
+	var parallelReaderReserve int64
 	var engineReservation *enginePrepareReservation
 	if engineTarget {
 		if cfg.EnginePrepareDepth < 0 || cfg.EnginePrepareDepth > 1 || cfg.LoadPipelineDepth < 0 || cfg.LoadPipelineDepth > 1 || cfg.EnginePrepareDepth == 1 && cfg.LoadPipelineDepth != 1 {
@@ -961,9 +979,26 @@ func loadData(collection *collections.Collection, backend *backenddb.DB, cfg run
 		if cfg.EnginePrepareMaxBytes <= fixedReserve {
 			return loadResult{}, fmt.Errorf("%w: prepared engine byte limit %d cannot reserve source and idle encoder scratch", collections.ErrPreparedInsertResourceLimit, cfg.EnginePrepareMaxBytes)
 		}
-		engineReservation = newEnginePrepareReservation(cfg.EnginePrepareMaxBytes - fixedReserve)
 		sourceBatchCeiling = min(int64(preparedSourceBatchCeiling), max(int64(1<<20), cfg.EnginePrepareMaxBytes/16))
 		sourceSlotBytes = sourceBatchCeiling + int64(2*cfg.BatchSize)*24
+		remainingAfterFixed := cfg.EnginePrepareMaxBytes - fixedReserve
+		if effectiveLoadWorkers > 1 && len(files) > 1 {
+			maxReaderBudget := min(remainingAfterFixed/4, remainingAfterFixed-2*sourceSlotBytes)
+			if maxReaderBudget < 2*parallelReaderBytesPerWorker {
+				effectiveLoadWorkers = 1
+			} else {
+				maxWorkers := int(maxReaderBudget / parallelReaderBytesPerWorker)
+				if maxWorkers < effectiveLoadWorkers {
+					effectiveLoadWorkers = maxWorkers
+				}
+				if effectiveLoadWorkers < 2 {
+					effectiveLoadWorkers = 1
+				} else {
+					parallelReaderReserve = int64(effectiveLoadWorkers) * parallelReaderBytesPerWorker
+				}
+			}
+		}
+		engineReservation = newEnginePrepareReservation(remainingAfterFixed - parallelReaderReserve)
 		if sourceSlotBytes >= engineReservation.limit {
 			return loadResult{}, fmt.Errorf("%w: prepared source slot %d exceeds byte limit %d", collections.ErrPreparedInsertResourceLimit, sourceSlotBytes, cfg.EnginePrepareMaxBytes)
 		}
@@ -1182,25 +1217,6 @@ func loadData(collection *collections.Collection, backend *backenddb.DB, cfg run
 			return nil
 		}
 
-		effectiveLoadWorkers := cfg.LoadWorkers
-		if effectiveLoadWorkers <= 0 {
-			if cfg.LoadReaders > 1 {
-				effectiveLoadWorkers = cfg.LoadReaders
-			} else if len(files) > 1 {
-				effectiveLoadWorkers = min(runtime.GOMAXPROCS(0), len(files))
-			} else {
-				effectiveLoadWorkers = 1
-			}
-		}
-		if len(files) > 0 && effectiveLoadWorkers > len(files) {
-			effectiveLoadWorkers = len(files)
-		}
-		if effectiveLoadWorkers < 1 {
-			effectiveLoadWorkers = 1
-		}
-		if engineTarget && cfg.EnginePrepareMaxBytes > 0 && cfg.EnginePrepareMaxBytes < 64<<20 {
-			effectiveLoadWorkers = 1
-		}
 		out.LoadWorkers = effectiveLoadWorkers
 
 		maxInputLineBytes := 1 << 30
@@ -1285,9 +1301,10 @@ func loadData(collection *collections.Collection, backend *backenddb.DB, cfg run
 			return nil
 		}
 		var parallelChans []chan parsedLineChunk
+		var releaseParallelFile func()
 		var stopParallel func()
 		if effectiveLoadWorkers > 1 && len(files) > 1 {
-			parallelChans, stopParallel = startParallelFileReaders(ctx, files, maxInputLineBytes, effectiveLoadWorkers)
+			parallelChans, releaseParallelFile, stopParallel = startParallelFileReaders(ctx, files, maxInputLineBytes, effectiveLoadWorkers)
 			defer stopParallel()
 		}
 		for fileIdx, path := range files {
@@ -1330,6 +1347,9 @@ func loadData(collection *collections.Collection, backend *backenddb.DB, cfg run
 				}
 				if err == nil && ctx.Err() != nil {
 					err = ctx.Err()
+				}
+				if releaseParallelFile != nil {
+					releaseParallelFile()
 				}
 			} else {
 				readBytes, compressedBytes, err = scanInputFile(path, maxInputLineBytes, func(raw []byte) error {
@@ -1510,7 +1530,7 @@ func loadData(collection *collections.Collection, backend *backenddb.DB, cfg run
 	out.EnginePeakOwnedBytes = enginePeakOwnedBytes.Load()
 	if engineReservation != nil {
 		out.EngineIdleScratchReserveBytes = preparedIdleScratchReserve
-		out.EnginePeakReservedBytes = engineReservation.peak() + preparedSourceScratchReserve + preparedIdleScratchReserve
+		out.EnginePeakReservedBytes = engineReservation.peak() + preparedSourceScratchReserve + preparedIdleScratchReserve + parallelReaderReserve
 	}
 	out.EnginePeakOwnedBatches = int(enginePeakOwnedBatches.Load())
 	out.EngineMaxTokenReservedBytes = engineMaxTokenReservedBytes.Load()

@@ -364,3 +364,93 @@ func mustMarshalInt(n int) []byte {
 	b, _ := json.Marshal(n)
 	return b
 }
+
+func TestJ1ParallelReaderBudgetRespectedUnderTightEnginePrepareMaxBytes(t *testing.T) {
+	fixtureDir := filepath.Join("..", "..", "testdata", "bluesky")
+	baseLines := readFixtureLines(t, filepath.Join(fixtureDir, "file_0001.json"))
+	multiDir := t.TempDir()
+	totalRows := 0
+	for i := 1; i <= 4; i++ {
+		writeGzipLines(t, filepath.Join(multiDir, "file_000"+itoa(i)+".json.gz"), baseLines)
+		totalRows += len(baseLines)
+	}
+
+	// Case 1: Tight budget (1850 MiB, just above 1-batch publisher commit reserve)
+	// charges parallel reader buffers against EnginePrepareMaxBytes and keeps
+	// EnginePeakReservedBytes strictly <= EnginePrepareMaxBytes.
+	tightBudget := int64(1850 << 20)
+	tightCfg, err := parseRunFlags([]string{
+		"-data-dir", multiDir,
+		"-db-dir", t.TempDir(),
+		"-reset",
+		"-scale", "subset",
+		"-rows", itoa(totalRows),
+		"-max-files", "4",
+		"-format", "json",
+		"-storage-layout", "row",
+		"-projection", "full",
+		"-queries", "q1",
+		"-batch-size", "16",
+		"-load-workers", "4",
+		"-engine-prepare-depth", "1",
+		"-engine-prepare-max-bytes", itoa(int(tightBudget)),
+		"-tries", "1",
+	})
+	if err != nil {
+		t.Fatalf("parseRunFlags tight: %v", err)
+	}
+	tightRes, err := runTreeDBBenchmark(tightCfg)
+	if err != nil {
+		t.Fatalf("runTreeDBBenchmark tight: %v", err)
+	}
+	if tightRes.Load.LoadWorkers < 2 || tightRes.Load.LoadWorkers > 4 {
+		t.Fatalf("tight budget load_workers=%d want in [2,4]", tightRes.Load.LoadWorkers)
+	}
+	minExpectedTight := int64(tightRes.Load.LoadWorkers) * parallelReaderBytesPerWorker
+	if tightRes.Load.EnginePeakReservedBytes < minExpectedTight {
+		t.Fatalf("tight budget EnginePeakReservedBytes=%d missing reader reserve >= %d", tightRes.Load.EnginePeakReservedBytes, minExpectedTight)
+	}
+	if tightRes.Load.EnginePeakReservedBytes > tightBudget {
+		t.Fatalf("tight budget EnginePeakReservedBytes=%d exceeds limit %d", tightRes.Load.EnginePeakReservedBytes, tightBudget)
+	}
+
+	// Case 2: Generous default budget admits all 4 parallel readers, charges their
+	// buffer reserve into EnginePeakReservedBytes, and matches query hash.
+	generousBudget := int64(9 << 29)
+	genCfg, err := parseRunFlags([]string{
+		"-data-dir", multiDir,
+		"-db-dir", t.TempDir(),
+		"-reset",
+		"-scale", "subset",
+		"-rows", itoa(totalRows),
+		"-max-files", "4",
+		"-format", "json",
+		"-storage-layout", "row",
+		"-projection", "full",
+		"-queries", "q1",
+		"-batch-size", "16",
+		"-load-workers", "4",
+		"-engine-prepare-depth", "1",
+		"-tries", "1",
+	})
+	if err != nil {
+		t.Fatalf("parseRunFlags generous: %v", err)
+	}
+	genRes, err := runTreeDBBenchmark(genCfg)
+	if err != nil {
+		t.Fatalf("runTreeDBBenchmark generous: %v", err)
+	}
+	if genRes.Load.LoadWorkers != 4 {
+		t.Fatalf("generous budget load_workers=%d want 4", genRes.Load.LoadWorkers)
+	}
+	minExpected := int64(4) * parallelReaderBytesPerWorker
+	if genRes.Load.EnginePeakReservedBytes < minExpected {
+		t.Fatalf("generous budget EnginePeakReservedBytes=%d missing reader reserve >= %d", genRes.Load.EnginePeakReservedBytes, minExpected)
+	}
+	if genRes.Load.EnginePeakReservedBytes > generousBudget {
+		t.Fatalf("generous budget EnginePeakReservedBytes=%d exceeds limit %d", genRes.Load.EnginePeakReservedBytes, generousBudget)
+	}
+	if tightRes.Queries[0].ResultHash != genRes.Queries[0].ResultHash {
+		t.Fatalf("query hash mismatch between tight and generous budgets")
+	}
+}
