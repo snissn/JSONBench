@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
@@ -445,5 +446,95 @@ func TestWaveAMutableHTAPPrimaryLayoutRowSidecarsParity(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestWaveAReportPreservesAndDistinguishesRowCompressionPresets(t *testing.T) {
+	resultsDir := t.TempDir()
+	writeRun := func(name, rowComp string) {
+		t.Helper()
+		res := runResult{
+			SchemaVersion:  schemaVersion,
+			System:         "TreeDB",
+			Engine:         "treedb-collections-direct-go",
+			Scale:          "subset",
+			RequestedRows:  10,
+			DatasetSize:    10,
+			Format:         "json",
+			StorageLayout:  storageLayoutRow,
+			QueryMode:      queryModeColdPerQuery,
+			MetadataMode:   metadataModeAutoAggregateMetadata,
+			Projection:     "full",
+			Profile:        "durable",
+			DataRoot:       "fast",
+			RowCompression: rowComp,
+			Queries: []queryRun{{
+				Name:        "q1",
+				FirstSec:    0.01,
+				BestSec:     0.01,
+				MedianSec:   0.01,
+				AttemptsSec: []float64{0.01},
+				ResultHash:  "abc123",
+			}},
+		}
+		raw, err := json.Marshal(res)
+		if err != nil {
+			t.Fatalf("marshal %s: %v", name, err)
+		}
+		if err := os.WriteFile(filepath.Join(resultsDir, name+".json"), raw, 0o644); err != nil {
+			t.Fatalf("write %s: %v", name, err)
+		}
+	}
+
+	writeRun("outer", string(collections.RowStoreCompressionOuterLeafZSTD))
+	writeRun("microblock", string(collections.RowStoreCompressionMicroblockZSTD))
+	writeRun("default", string(collections.RowStoreCompressionDefaultLZ4))
+
+	rows, err := collectTreeDBRows(resultsDir)
+	if err != nil {
+		t.Fatalf("collectTreeDBRows: %v", err)
+	}
+	if len(rows) != 3 {
+		t.Fatalf("rows=%d want 3", len(rows))
+	}
+
+	byComp := make(map[string]reportRow, len(rows))
+	for _, r := range rows {
+		byComp[r.RowCompression] = r
+	}
+	outerRow, ok := byComp["outer-zstd"]
+	if !ok {
+		t.Fatalf("missing outer-zstd row: %+v", rows)
+	}
+	microRow, ok := byComp["microblock-zstd"]
+	if !ok {
+		t.Fatalf("missing microblock-zstd row: %+v", rows)
+	}
+	defRow, ok := byComp["default"]
+	if !ok {
+		t.Fatalf("missing default row: %+v", rows)
+	}
+	if outerRow.CompressionMode != "row=outer-zstd" {
+		t.Fatalf("outer CompressionMode=%q want %q", outerRow.CompressionMode, "row=outer-zstd")
+	}
+	if microRow.CompressionMode != "row=microblock-zstd" {
+		t.Fatalf("microblock CompressionMode=%q want %q", microRow.CompressionMode, "row=microblock-zstd")
+	}
+	if defRow.CompressionMode != "not_applicable" {
+		t.Fatalf("default CompressionMode=%q want %q", defRow.CompressionMode, "not_applicable")
+	}
+	if reportRowLayout(outerRow) == reportRowLayout(microRow) {
+		t.Fatalf("expected distinct reportRowLayout labels, both=%q", reportRowLayout(outerRow))
+	}
+	if reportRowLayout(defRow) != "json/full" {
+		t.Fatalf("default reportRowLayout=%q want %q", reportRowLayout(defRow), "json/full")
+	}
+
+	md := string(renderMarkdownReport(reportDocument{Rows: rows}))
+	if !strings.Contains(md, "json/full+row=outer-zstd") || !strings.Contains(md, "json/full+row=microblock-zstd") {
+		t.Fatalf("markdown report missing distinct row-compression layout labels:\n%s", md)
+	}
+	if !strings.Contains(md, "| row=outer-zstd |") || !strings.Contains(md, "| row=microblock-zstd |") {
+		t.Fatalf("markdown report missing distinct row-compression attribution modes:\n%s", md)
 	}
 }

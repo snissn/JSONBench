@@ -11,6 +11,8 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+
+	"github.com/snissn/gomap/TreeDB/collections"
 	"time"
 )
 
@@ -53,6 +55,7 @@ type reportRow struct {
 	FallbackReason                                                string    `json:"fallback_reason,omitempty"`
 	MetadataDataScanPath                                          string    `json:"metadata_data_scan_path,omitempty"`
 	SortLayout                                                    string    `json:"sort_layout,omitempty"`
+	RowCompression                                                string    `json:"row_compression,omitempty"`
 	CompressionMode                                               string    `json:"compression_mode,omitempty"`
 	MutationMode                                                  string    `json:"mutation_mode,omitempty"`
 	DocumentScanFallback                                          bool      `json:"document_scan_fallback"`
@@ -566,6 +569,7 @@ func collectTreeDBRows(dir string) ([]reportRow, error) {
 				FallbackReason:                                fallbackReason,
 				MetadataDataScanPath:                          scanPath,
 				SortLayout:                                    reportRowSortLayout(result.StorageLayout, result.Projection),
+				RowCompression:                                result.RowCompression,
 				CompressionMode:                               reportRowCompressionMode(result),
 				MutationMode:                                  reportRowMutationMode(result),
 				DocumentScanFallback:                          scanPath == "document_row_scan",
@@ -927,37 +931,54 @@ func reportRowSortLayout(layout, projection string) string {
 	}
 }
 
+func reportRowEffectiveRowCompression(result runResult) string {
+	rowComp := strings.ToLower(strings.TrimSpace(result.RowCompression))
+	if (rowComp == "" || rowComp == string(collections.RowStoreCompressionDefaultLZ4)) && result.RowMicroblocks {
+		return string(collections.RowStoreCompressionMicroblockZSTD)
+	}
+	if rowComp == "" || rowComp == string(collections.RowStoreCompressionDefaultLZ4) {
+		return ""
+	}
+	return rowComp
+}
+
 func reportRowCompressionMode(result runResult) string {
+	rowComp := reportRowEffectiveRowCompression(result)
 	if !isColumnStoreLayout(result.StorageLayout) {
+		if rowComp != "" {
+			return "row=" + rowComp
+		}
 		return "not_applicable"
 	}
-	if result.Storage.ColumnStorePhysical == nil {
-		return "not_reported"
-	}
-	details := result.Storage.ColumnStorePhysical.Totals.TypedColumnSections.CompressionDetail
-	if len(details) == 0 {
-		for _, part := range result.Storage.ColumnStorePhysical.TypedColumnParts {
-			details = append(details, part.Image.CompressionDetail...)
+	colMode := "not_reported"
+	if result.Storage.ColumnStorePhysical != nil {
+		details := result.Storage.ColumnStorePhysical.Totals.TypedColumnSections.CompressionDetail
+		if len(details) == 0 {
+			for _, part := range result.Storage.ColumnStorePhysical.TypedColumnParts {
+				details = append(details, part.Image.CompressionDetail...)
+			}
+		}
+		if len(details) > 0 {
+			requested := make(map[string]int)
+			actual := make(map[string]int)
+			fallback := make(map[string]int)
+			for _, detail := range details {
+				requested[strings.TrimSpace(detail.RequestedCompression)] += detail.Blocks
+				actual[strings.TrimSpace(detail.ActualCompression)] += detail.Blocks
+				if reason := strings.TrimSpace(detail.FallbackReason); reason != "" {
+					fallback[reason] += detail.Blocks
+				}
+			}
+			colMode = "requested=" + formatStringCountMap(requested) + "; actual=" + formatStringCountMap(actual)
+			if len(fallback) > 0 {
+				colMode += "; fallback=" + formatStringCountMap(fallback)
+			}
 		}
 	}
-	if len(details) == 0 {
-		return "not_reported"
+	if rowComp != "" {
+		return "row=" + rowComp + "; " + colMode
 	}
-	requested := make(map[string]int)
-	actual := make(map[string]int)
-	fallback := make(map[string]int)
-	for _, detail := range details {
-		requested[strings.TrimSpace(detail.RequestedCompression)] += detail.Blocks
-		actual[strings.TrimSpace(detail.ActualCompression)] += detail.Blocks
-		if reason := strings.TrimSpace(detail.FallbackReason); reason != "" {
-			fallback[reason] += detail.Blocks
-		}
-	}
-	mode := "requested=" + formatStringCountMap(requested) + "; actual=" + formatStringCountMap(actual)
-	if len(fallback) > 0 {
-		mode += "; fallback=" + formatStringCountMap(fallback)
-	}
-	return mode
+	return colMode
 }
 
 func formatStringCountMap(counts map[string]int) string {
@@ -1780,6 +1801,9 @@ func reportRowLayout(row reportRow) string {
 	}
 	if row.RetainedPayloadEncoding != "" && row.RetainedPayloadEncoding != "none" {
 		layout += "+retained=" + row.RetainedPayloadEncoding
+	}
+	if row.RowCompression != "" && row.RowCompression != string(collections.RowStoreCompressionDefaultLZ4) {
+		layout += "+row=" + row.RowCompression
 	}
 	return layout
 }
