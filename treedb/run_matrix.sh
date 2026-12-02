@@ -175,7 +175,7 @@ run_cell() {
   case "$VALIDATE_RECONSTRUCTION" in
     1|true|TRUE|yes|YES|on|ON)
       case "$storage_layout" in
-        column-store-full|column-store-full-prepared)
+        column-store-full|column-store-full-prepared|column-shredded|row-with-column-sidecars|hybrid-row-column-prepared)
           validate_arg=(-validate-reconstruction)
           ;;
       esac
@@ -257,24 +257,41 @@ run_cell() {
 for scale in $SCALES; do
   for format in $FORMATS; do
     for storage_layout in $STORAGE_LAYOUTS; do
-      if [[ "$storage_layout" != "row" && "$format" != "json" ]]; then
-        echo "skip format=$format for storage_layout=$storage_layout (column-store supports json only)" >&2
-        continue
-      fi
+      case "$storage_layout" in
+        row|row-with-column-sidecars|hybrid-row-column-prepared)
+          if [[ "$format" != "json" && "$format" != "template-v1" ]]; then
+            echo "skip format=$format for storage_layout=$storage_layout (supports json or template-v1)" >&2
+            continue
+          fi
+          ;;
+        *)
+          if [[ "$format" != "json" ]]; then
+            echo "skip format=$format for storage_layout=$storage_layout (column-store supports json only)" >&2
+            continue
+          fi
+          ;;
+      esac
       if [[ "$SUITE" == "full" || "$SUITE" == "all" ]]; then
         case "$storage_layout" in
-          row|column-store-full|column-store-full-prepared)
+          row|row-with-column-sidecars|hybrid-row-column-prepared|column-shredded|column-store-full|column-store-full-prepared)
             run_cell "$scale" "$format" "$storage_layout" "full" "all"
             ;;
           *)
-            echo "skip full suite for storage_layout=$storage_layout (use column-store-full or column-store-full-prepared for full-data column-store cells)" >&2
+            echo "skip full suite for storage_layout=$storage_layout (use row, row-with-column-sidecars, column-shredded, column-store-full, or column-store-full-prepared for full-data cells)" >&2
             ;;
         esac
       fi
       if [[ "$SUITE" == "minimal" || "$SUITE" == "all" ]]; then
-        for query in $QUERY_CELLS; do
-          run_cell "$scale" "$format" "$storage_layout" "$query" "$query"
-        done
+        case "$storage_layout" in
+          row-with-column-sidecars|hybrid-row-column-prepared|column-shredded|column-store-full|column-store-full-prepared)
+            echo "skip minimal suite for storage_layout=$storage_layout (requires -projection full)" >&2
+            ;;
+          *)
+            for query in $QUERY_CELLS; do
+              run_cell "$scale" "$format" "$storage_layout" "$query" "$query"
+            done
+            ;;
+        esac
       fi
     done
   done

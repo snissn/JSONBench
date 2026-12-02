@@ -58,6 +58,8 @@ type runConfig struct {
 	LoadWorkers                int
 	EnginePrepareDepth         int
 	EnginePrepareMaxBytes      int64
+	RowCompression             string
+	RowDictID                  uint64
 	RowMicroblocks             bool
 	RowMicroblockBytes         int
 	PointReadSamples           int
@@ -117,6 +119,7 @@ type runResult struct {
 	QueryReadyPrepareSec          float64                                       `json:"query_ready_prepare_seconds,omitempty"`
 	PrepareProfile                *phaseProfileFiles                            `json:"prepare_profile,omitempty"`
 	IngestToQueryReadySec         float64                                       `json:"ingest_to_query_ready_seconds,omitempty"`
+	RowCompression                string                                        `json:"row_compression,omitempty"`
 	RowMicroblocks                bool                                          `json:"row_microblocks,omitempty"`
 	RowMicroblockBytes            int                                           `json:"row_microblock_bytes,omitempty"`
 	PointReadSamples              int                                           `json:"point_read_samples,omitempty"`
@@ -321,7 +324,7 @@ func parseRunFlags(args []string) (runConfig, error) {
 	fs.IntVar(&cfg.Rows, "rows", 0, "Maximum rows to load; defaults from -scale")
 	fs.IntVar(&cfg.MaxFiles, "max-files", 0, "Maximum input files to read; defaults from -scale")
 	fs.StringVar(&cfg.Format, "format", cfg.Format, "TreeDB collection format: json or template-v1")
-	fs.StringVar(&cfg.StorageLayout, "storage-layout", cfg.StorageLayout, "TreeDB storage layout: row, column-store, column-store-prepared, column-store-prepared-metadata, column-store-full, column-store-full-prepared, or hybrid-row-column-prepared")
+	fs.StringVar(&cfg.StorageLayout, "storage-layout", cfg.StorageLayout, "TreeDB storage layout: row, row-with-column-sidecars, column-shredded (legacy: column-store, column-store-prepared, column-store-prepared-metadata, column-store-full, column-store-full-prepared, hybrid-row-column-prepared)")
 	fs.StringVar(&cfg.QueryMode, "query-mode", cfg.QueryMode, "Query timing mode: one_shot_end_to_end, first_touch_after_open, cold_per_query (requires -tries 1), session_rounds, or hot_prepared_run")
 	fs.StringVar(&cfg.MetadataMode, "metadata-mode", cfg.MetadataMode, "Column-store metadata mode: auto_aggregate_metadata or no_aggregate_metadata")
 	fs.StringVar(&cfg.RetainedPayloadEncoding, "column-store-retained-payload-encoding", os.Getenv(envColumnStoreRetainedPayloadEncoding), "Retained-payload encoding override for full-data column-store non-column retained payloads (default/template-v1,json,semantic-stream-v1). Can also be set with "+envColumnStoreRetainedPayloadEncoding)
@@ -333,8 +336,10 @@ func parseRunFlags(args []string) (runConfig, error) {
 	fs.IntVar(&cfg.LoadWorkers, "load-workers", cfg.LoadWorkers, "Parallel input file decompression/parse workers (0=auto min(GOMAXPROCS,len(files)), 1=serial)")
 	fs.IntVar(&cfg.EnginePrepareDepth, "engine-prepare-depth", cfg.EnginePrepareDepth, "Engine batches prepared ahead of ordered commit (0 or 1)")
 	fs.Int64Var(&cfg.EnginePrepareMaxBytes, "engine-prepare-max-bytes", cfg.EnginePrepareMaxBytes, "Total in-flight source, prepared batch, and ordered-commit reservation bytes")
-	fs.BoolVar(&cfg.RowMicroblocks, "row-microblocks", cfg.RowMicroblocks, "Configure packed grouped value-log row micro-blocks with pointer-only B+Tree leaves")
-	fs.IntVar(&cfg.RowMicroblockBytes, "row-microblock-bytes", cfg.RowMicroblockBytes, "Target compressed byte size per packed row micro-block when -row-microblocks is enabled")
+	fs.StringVar(&cfg.RowCompression, "row-compression", "", "Row-store compression preset: default, outer-zstd, outer-dict-zstd, microblock-zstd, or microblock-dict-zstd")
+	fs.Uint64Var(&cfg.RowDictID, "row-dict-id", 0, "Optional dictionary ID hint for dictionary-compressed row-store presets (0=auto)")
+	fs.BoolVar(&cfg.RowMicroblocks, "row-microblocks", cfg.RowMicroblocks, "Configure packed grouped value-log row micro-blocks with pointer-only B+Tree leaves (maps to -row-compression microblock-zstd when -row-compression is default)")
+	fs.IntVar(&cfg.RowMicroblockBytes, "row-microblock-bytes", cfg.RowMicroblockBytes, "Target compressed byte size per packed row micro-block when row micro-blocks are enabled")
 	fs.IntVar(&cfg.PointReadSamples, "point-read-samples", cfg.PointReadSamples, "Number of deterministic live document IDs to benchmark via Collection.Get after queries finish (0=disabled)")
 	fs.Int64Var(&cfg.QueryReadyMaxInFlightBytes, "query-ready-max-in-flight-bytes", cfg.QueryReadyMaxInFlightBytes, "Memory bound for PrepareQueryReadyColumnGeneration in bytes (0=engine default)")
 	fs.StringVar(&cfg.Profile, "profile", cfg.Profile, "TreeDB profile: fast, wal_on_fast, durable, bench")
@@ -367,6 +372,11 @@ func parseRunFlags(args []string) (runConfig, error) {
 	if err != nil {
 		return cfg, err
 	}
+	rowCompression, err := effectiveRowCompression(cfg)
+	if err != nil {
+		return cfg, err
+	}
+	cfg.RowCompression = string(rowCompression)
 	cfg.QueryMode, err = normalizeQueryMode(cfg.QueryMode)
 	if err != nil {
 		return cfg, err
@@ -406,6 +416,9 @@ func parseRunFlags(args []string) (runConfig, error) {
 	}
 	if cfg.RowMicroblockBytes <= 0 {
 		return cfg, errors.New("-row-microblock-bytes must be positive")
+	}
+	if cfg.RowDictID != 0 {
+		return cfg, errors.New("-row-dict-id > 0 is not yet supported; pass 0 for automatic dictionary selection")
 	}
 	if cfg.PointReadSamples < 0 {
 		return cfg, errors.New("-point-read-samples must be non-negative")
@@ -467,6 +480,18 @@ func runTreeDBBenchmark(cfg runConfig) (runResult, error) {
 
 func runTreeDBBenchmarkWithOpener(cfg runConfig, open backendOpener) (runResult, error) {
 	var err error
+	cfg.StorageLayout, err = normalizeStorageLayout(cfg.StorageLayout)
+	if err != nil {
+		return runResult{}, err
+	}
+	rowCompression, err := effectiveRowCompression(cfg)
+	if err != nil {
+		return runResult{}, err
+	}
+	cfg.RowCompression = string(rowCompression)
+	if cfg.RowDictID != 0 {
+		return runResult{}, errors.New("-row-dict-id > 0 is not yet supported; pass 0 for automatic dictionary selection")
+	}
 	cfg.QueryMode, err = normalizeQueryMode(cfg.QueryMode)
 	if err != nil {
 		return runResult{}, err
@@ -708,9 +733,12 @@ func runTreeDBBenchmarkWithOpener(cfg runConfig, open backendOpener) (runResult,
 		Storage:                       storage,
 		Compaction:                    compaction,
 		Reconstruction:                reconstruction,
+		RowCompression:                cfg.RowCompression,
 		RowMicroblocks:                cfg.RowMicroblocks,
 		RowMicroblockBytes: func() int {
-			if cfg.RowMicroblocks {
+			if cfg.RowMicroblocks ||
+				cfg.RowCompression == string(collections.RowStoreCompressionMicroblockZSTD) ||
+				cfg.RowCompression == string(collections.RowStoreCompressionMicroblockDictZSTD) {
 				return cfg.RowMicroblockBytes
 			}
 			return 0
@@ -789,25 +817,24 @@ func compactLoadedData(ctx context.Context, collection *collections.Collection, 
 		}
 	}
 
-	stats, err := collection.CompactStorage(ctx, collections.CompactStorageOptions{
+	const maxCompactStoragePasses = 4
+	compactOpts := collections.CompactStorageOptions{
 		SyncEachPhase:            true,
 		ValueLogRewriteBatchSize: cfg.CompactBatchSize,
-	})
-	if err != nil {
-		return out, fmt.Errorf("compact storage: %w", err)
 	}
-	if !stats.Storage.FullyCompacted {
+	stats, err := collection.CompactStorage(ctx, compactOpts)
+	if err != nil {
+		return out, fmt.Errorf("compact storage pass 1: %w", err)
+	}
+	for pass := 2; pass <= maxCompactStoragePasses && !stats.Storage.FullyCompacted; pass++ {
 		if backend != nil {
 			if err := backend.Checkpoint(); err != nil {
-				return out, fmt.Errorf("checkpoint before second compact storage pass: %w", err)
+				return out, fmt.Errorf("checkpoint before compact storage pass %d: %w", pass, err)
 			}
 		}
-		stats, err = collection.CompactStorage(ctx, collections.CompactStorageOptions{
-			SyncEachPhase:            true,
-			ValueLogRewriteBatchSize: cfg.CompactBatchSize,
-		})
+		stats, err = collection.CompactStorage(ctx, compactOpts)
 		if err != nil {
-			return out, fmt.Errorf("compact storage second pass: %w", err)
+			return out, fmt.Errorf("compact storage pass %d: %w", pass, err)
 		}
 	}
 	if !stats.Storage.FullyCompacted {
@@ -874,8 +901,17 @@ func openBackend(cfg runConfig) (*backenddb.DB, func() error, error) {
 		// pre-writing a partial config.
 		treedb.ApplyProfile(&opts, treedb.ProfileCommandWALDurable)
 	}
-	if cfg.RowMicroblocks {
-		collections.ConfigureRowGroupValueLog(&opts.ValueLog, cfg.RowMicroblockBytes)
+	rowMode, err := effectiveRowCompression(cfg)
+	if err != nil {
+		return nil, nil, err
+	}
+	if rowMode != collections.RowStoreCompressionDefaultLZ4 {
+		if err := collections.ConfigureRowStoreStorage(&opts, rowMode, cfg.RowMicroblockBytes); err != nil {
+			return nil, nil, err
+		}
+		if opts.IndexOuterLeavesInValueLog {
+			opts.IndexInternalBaseDelta = false
+		}
 	}
 	return treedb.OpenBackendWithCachedLeafLog(opts)
 }
@@ -889,8 +925,25 @@ func createCollection(manager *collections.CollectionManager, cfg runConfig) (*c
 	if err != nil {
 		return nil, err
 	}
+	var primaryLayout collections.PrimaryStorageLayout
+	var columnSidecars *collections.ProjectedColumnSidecarsConfig
 	var columnStore *collections.ColumnStoreConfig
-	if isColumnStoreLayout(cfg.StorageLayout) {
+	switch {
+	case cfg.StorageLayout == storageLayoutRow:
+		primaryLayout = collections.PrimaryLayoutRow
+	case isRowWithColumnSidecarsLayout(cfg.StorageLayout):
+		primaryLayout = collections.PrimaryLayoutRow
+		columnSidecars, err = columnSidecarConfigForRun(cfg)
+		if err != nil {
+			return nil, err
+		}
+	case isShreddedPreparedColumnLayout(cfg.StorageLayout):
+		primaryLayout = collections.PrimaryLayoutColumnShredded
+		columnStore, err = columnStoreConfigForRun(cfg)
+		if err != nil {
+			return nil, err
+		}
+	case isColumnStoreLayout(cfg.StorageLayout):
 		columnStore, err = columnStoreConfigForRun(cfg)
 		if err != nil {
 			return nil, err
@@ -900,8 +953,10 @@ func createCollection(manager *collections.CollectionManager, cfg runConfig) (*c
 		Name: cfg.Collection,
 		Options: collections.CollectionOptions{
 			DocumentFormat:          format,
+			PrimaryLayout:           primaryLayout,
 			DataRootStoragePolicy:   policy,
 			IndexStateStoragePolicy: policy,
+			ColumnSidecars:          columnSidecars,
 			ColumnStore:             columnStore,
 		},
 	})
@@ -950,13 +1005,13 @@ func rowPreparedPathCompatible(cfg runConfig) bool {
 }
 
 func enginePreparationTargetConfig(cfg runConfig) bool {
-	switch cfg.StorageLayout {
-	case storageLayoutColumnStoreFullPrepared:
+	switch {
+	case isShreddedPreparedColumnLayout(cfg.StorageLayout):
 		encoding, _ := columnStoreRetainedPayloadEncodingStatus(cfg)
 		return encoding == string(collections.ColumnRetainedPayloadEncodingSemanticStreamV1)
-	case storageLayoutHybridRowColumnPrepared:
-		return cfg.Projection == "full" && cfg.Format == "json"
-	case storageLayoutRow:
+	case isRowWithColumnSidecarsLayout(cfg.StorageLayout):
+		return cfg.Projection == "full" && (cfg.Format == "json" || cfg.Format == "template-v1")
+	case cfg.StorageLayout == storageLayoutRow:
 		return cfg.Format == "json" || cfg.Format == "template-v1"
 	}
 	return false
@@ -971,9 +1026,10 @@ func loadData(collection *collections.Collection, backend *backenddb.DB, cfg run
 	// Direct programmatic configs with an unset limit keep the historical
 	// ordinary path. Parsed target CLI configs require a positive limit.
 	engineTarget := (cfg.EnginePrepareMaxBytes > 0 &&
-		((cfg.StorageLayout == storageLayoutColumnStoreFullPrepared && cfg.Projection == "full" && format == collections.DocumentFormatJSON &&
+		((isShreddedPreparedColumnLayout(cfg.StorageLayout) && cfg.Projection == "full" && format == collections.DocumentFormatJSON &&
 			retainedEncoding == string(collections.ColumnRetainedPayloadEncodingSemanticStreamV1)) ||
-			(cfg.StorageLayout == storageLayoutHybridRowColumnPrepared && cfg.Projection == "full" && format == collections.DocumentFormatJSON))) ||
+			(isRowWithColumnSidecarsLayout(cfg.StorageLayout) && cfg.Projection == "full" &&
+				(format == collections.DocumentFormatJSON || format == collections.DocumentFormatTemplateV1)))) ||
 		rowPreparedPathCompatible(cfg)
 	effectiveLoadWorkers := cfg.LoadWorkers
 	if effectiveLoadWorkers <= 0 {
@@ -1988,6 +2044,8 @@ func rootStoragePolicy(raw string) (collections.RootStoragePolicy, error) {
 
 func treeDBDataShape(cfg runConfig) string {
 	switch {
+	case isRowWithColumnSidecarsLayout(cfg.StorageLayout) && cfg.Format == "template-v1":
+		return "full-retained-template-v1"
 	case isFullDataColumnStoreLayout(cfg.StorageLayout):
 		return "full-retained-json"
 	case isColumnStoreLayout(cfg.StorageLayout):
@@ -2003,7 +2061,7 @@ func columnStoreRetainedPayloadPolicy(cfg runConfig) string {
 	if !isColumnStoreLayout(cfg.StorageLayout) {
 		return ""
 	}
-	if cfg.StorageLayout == storageLayoutHybridRowColumnPrepared {
+	if isRowWithColumnSidecarsLayout(cfg.StorageLayout) {
 		return string(collections.ColumnRetainedPayloadFull)
 	}
 	if isFullDataColumnStoreLayout(cfg.StorageLayout) {
@@ -2016,7 +2074,7 @@ func columnStoreRetainedPayloadEncodingStatus(cfg runConfig) (string, string) {
 	if !isColumnStoreLayout(cfg.StorageLayout) {
 		return "", ""
 	}
-	columnStore, err := columnStoreConfigForProjection(cfg.Projection, cfg.StorageLayout, cfg.RetainedPayloadEncoding)
+	columnStore, err := columnStoreConfigForRun(cfg)
 	if err != nil {
 		return "", ""
 	}

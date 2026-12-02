@@ -69,7 +69,7 @@ func renderColumnStoreCompactSummary(doc reportDocument) []byte {
 			continue
 		}
 		switch row.StorageLayout {
-		case storageLayoutColumnStore, storageLayoutColumnStorePrepared, storageLayoutColumnStorePreparedMetadata, storageLayoutColumnStoreFull, storageLayoutColumnStoreFullPrepared:
+		case storageLayoutColumnStore, storageLayoutColumnStorePrepared, storageLayoutColumnStorePreparedMetadata, storageLayoutColumnStoreFull, storageLayoutColumnStoreFullPrepared, storageLayoutColumnShredded, storageLayoutRowWithColumnSidecars, storageLayoutHybridRowColumnPrepared:
 			rows = append(rows, row)
 		}
 	}
@@ -129,6 +129,12 @@ func columnSummaryLayoutRank(layout string) int {
 		return 3
 	case storageLayoutColumnStoreFullPrepared:
 		return 4
+	case storageLayoutColumnShredded:
+		return 5
+	case storageLayoutRowWithColumnSidecars:
+		return 6
+	case storageLayoutHybridRowColumnPrepared:
+		return 7
 	default:
 		return 100
 	}
@@ -150,7 +156,7 @@ func columnSummaryExecutionMode(row reportRow) string {
 		return "prepared storage scan"
 	case storageLayoutColumnStoreFull:
 		return "direct physical scan"
-	case storageLayoutColumnStoreFullPrepared:
+	case storageLayoutColumnStoreFullPrepared, storageLayoutColumnShredded, storageLayoutRowWithColumnSidecars, storageLayoutHybridRowColumnPrepared:
 		if row.AggregateMetadataUsed && columnStoreUsesAggregateMetadata(row.StorageLayout, row.Query) {
 			return "full-prepared aggregate metadata"
 		}
