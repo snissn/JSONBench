@@ -10,15 +10,16 @@ import (
 // preparedLoadBatch owns all IDs and documents for one ordered InsertBatch
 // handoff. The producer must not reuse these slices after emit returns.
 type preparedLoadBatch struct {
-	ordinal            int
-	ids                [][]byte
-	docs               [][]byte
-	logicalBytes       int64
-	engine             *collections.PreparedInsertBatch
-	reservation        int64
-	prepCreditReady    chan struct{}
-	enginePrepareStart time.Time
-	enginePrepareEnd   time.Time
+	ordinal             int
+	ids                 [][]byte
+	docs                [][]byte
+	logicalBytes        int64
+	engine              *collections.PreparedInsertBatch
+	reservation         int64
+	bypassEnginePrepare bool
+	prepCreditReady     chan struct{}
+	enginePrepareStart  time.Time
+	enginePrepareEnd    time.Time
 }
 
 type loadPipelineStats struct {

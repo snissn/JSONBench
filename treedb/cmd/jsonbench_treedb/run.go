@@ -320,7 +320,7 @@ func parseRunFlags(args []string) (runConfig, error) {
 	fs.StringVar(&cfg.Scale, "scale", cfg.Scale, "Scale label: subset, 1m, 10m, 100m, 1000m")
 	fs.IntVar(&cfg.Rows, "rows", 0, "Maximum rows to load; defaults from -scale")
 	fs.IntVar(&cfg.MaxFiles, "max-files", 0, "Maximum input files to read; defaults from -scale")
-	fs.StringVar(&cfg.Format, "format", cfg.Format, "TreeDB collection format: json, template-v1, or bson")
+	fs.StringVar(&cfg.Format, "format", cfg.Format, "TreeDB collection format: json or template-v1")
 	fs.StringVar(&cfg.StorageLayout, "storage-layout", cfg.StorageLayout, "TreeDB storage layout: row, column-store, column-store-prepared, column-store-prepared-metadata, column-store-full, column-store-full-prepared, or hybrid-row-column-prepared")
 	fs.StringVar(&cfg.QueryMode, "query-mode", cfg.QueryMode, "Query timing mode: one_shot_end_to_end, first_touch_after_open, cold_per_query (requires -tries 1), session_rounds, or hot_prepared_run")
 	fs.StringVar(&cfg.MetadataMode, "metadata-mode", cfg.MetadataMode, "Column-store metadata mode: auto_aggregate_metadata or no_aggregate_metadata")
@@ -915,6 +915,40 @@ func createCollection(manager *collections.CollectionManager, cfg runConfig) (*c
 	return collection, nil
 }
 
+const (
+	preparedSourceScratchReserve = 2 << 20  // Scanner token and gzip/buffered-reader scratch.
+	preparedIdleScratchReserve   = 32 << 20 // TreeDB retained raw-block pool: four 8 MiB slots.
+	preparedSourceBatchCeiling   = 10 << 20
+)
+
+func rowPreparedPathCompatible(cfg runConfig) bool {
+	if cfg.StorageLayout != storageLayoutRow || cfg.Projection != "full" {
+		return false
+	}
+	if cfg.Format != "json" && cfg.Format != "template-v1" {
+		return false
+	}
+	if cfg.Profile == "bench" || cfg.DataRoot == "compressed" {
+		return false
+	}
+	if cfg.EnginePrepareMaxBytes <= 0 || cfg.LoadPipelineDepth != 1 {
+		return false
+	}
+	if cfg.EnginePrepareDepth < 0 || cfg.EnginePrepareDepth > 1 {
+		return false
+	}
+	if cfg.BatchSize <= 0 || cfg.BatchSize > 16<<10 {
+		return false
+	}
+	fixedReserve := int64(preparedSourceScratchReserve + preparedIdleScratchReserve)
+	if cfg.EnginePrepareMaxBytes <= fixedReserve {
+		return false
+	}
+	sourceBatchCeiling := min(int64(preparedSourceBatchCeiling), max(int64(1<<20), cfg.EnginePrepareMaxBytes/16))
+	sourceSlotBytes := sourceBatchCeiling + int64(2*cfg.BatchSize)*24
+	return sourceSlotBytes < cfg.EnginePrepareMaxBytes-fixedReserve
+}
+
 func enginePreparationTargetConfig(cfg runConfig) bool {
 	switch cfg.StorageLayout {
 	case storageLayoutColumnStoreFullPrepared:
@@ -923,10 +957,7 @@ func enginePreparationTargetConfig(cfg runConfig) bool {
 	case storageLayoutHybridRowColumnPrepared:
 		return cfg.Projection == "full" && cfg.Format == "json"
 	case storageLayoutRow:
-		switch cfg.Format {
-		case "json", "template-v1", "bson":
-			return true
-		}
+		return cfg.Format == "json" || cfg.Format == "template-v1"
 	}
 	return false
 }
@@ -939,15 +970,11 @@ func loadData(collection *collections.Collection, backend *backenddb.DB, cfg run
 	retainedEncoding, _ := collections.ColumnRetainedPayloadEncodingStatus(collection.Meta().Options.ColumnStore)
 	// Direct programmatic configs with an unset limit keep the historical
 	// ordinary path. Parsed target CLI configs require a positive limit.
-	engineTarget := cfg.EnginePrepareMaxBytes > 0 &&
+	engineTarget := (cfg.EnginePrepareMaxBytes > 0 &&
 		((cfg.StorageLayout == storageLayoutColumnStoreFullPrepared && cfg.Projection == "full" && format == collections.DocumentFormatJSON &&
 			retainedEncoding == string(collections.ColumnRetainedPayloadEncodingSemanticStreamV1)) ||
-			(cfg.StorageLayout == storageLayoutHybridRowColumnPrepared && cfg.Projection == "full" && format == collections.DocumentFormatJSON) ||
-			(cfg.StorageLayout == storageLayoutRow && cfg.LoadPipelineDepth > 0 &&
-				(format == collections.DocumentFormatJSON || format == collections.DocumentFormatTemplateV1 || format == collections.DocumentFormatBSON)))
-	const preparedSourceScratchReserve = 2 << 20 // Scanner token and gzip/buffered-reader scratch.
-	const preparedIdleScratchReserve = 32 << 20  // TreeDB retained raw-block pool: four 8 MiB slots.
-	const preparedSourceBatchCeiling = 10 << 20
+			(cfg.StorageLayout == storageLayoutHybridRowColumnPrepared && cfg.Projection == "full" && format == collections.DocumentFormatJSON))) ||
+		rowPreparedPathCompatible(cfg)
 	effectiveLoadWorkers := cfg.LoadWorkers
 	if effectiveLoadWorkers <= 0 {
 		if cfg.LoadReaders > 1 {
@@ -1024,7 +1051,10 @@ func loadData(collection *collections.Collection, backend *backenddb.DB, cfg run
 	var engineMaxTokenReservedBytes atomic.Int64
 	var engineBudgetRetryBatches atomic.Int64
 	var engineFirstBudgetRetryReason string
-	var engineFallbackReason string
+	var engineFallbackReason atomic.Pointer[string]
+	setEngineFallbackReason := func(reason string) {
+		engineFallbackReason.Store(&reason)
+	}
 	var engineLiveBytes, enginePeakOwnedBytes atomic.Int64
 	var engineLiveBatches, enginePeakOwnedBatches atomic.Int64
 	trackPrepared := func(prepared *collections.PreparedInsertBatch) {
@@ -1046,7 +1076,7 @@ func loadData(collection *collections.Collection, backend *backenddb.DB, cfg run
 		engineLiveBatches.Add(-1)
 	}
 	prepareEngineBatch := func(ctx context.Context, batch *preparedLoadBatch) error {
-		if !engineTarget {
+		if !engineTarget || batch.bypassEnginePrepare {
 			return nil
 		}
 		for {
@@ -1104,7 +1134,7 @@ func loadData(collection *collections.Collection, backend *backenddb.DB, cfg run
 			if errors.Is(err, collections.ErrPreparedInsertResourceLimit) || !errors.Is(err, collections.ErrPreparedInsertIneligible) {
 				return err
 			}
-			engineFallbackReason = err.Error()
+			setEngineFallbackReason(err.Error())
 			engineFallbackBatches.Add(1)
 			return nil
 		}
@@ -1220,7 +1250,7 @@ func loadData(collection *collections.Collection, backend *backenddb.DB, cfg run
 		out.LoadWorkers = effectiveLoadWorkers
 
 		maxInputLineBytes := 1 << 30
-		if engineTarget {
+		if engineTarget && cfg.StorageLayout != storageLayoutRow {
 			maxInputLineBytes = 1 << 20
 		}
 
@@ -1248,6 +1278,41 @@ func loadData(collection *collections.Collection, backend *backenddb.DB, cfg run
 				return err
 			}
 			if engineTarget {
+				if cfg.StorageLayout == storageLayoutRow && (len(raw) > 128<<10 || int64(len(raw)+8) > sourceBatchCeiling) {
+					if len(ids) > 0 {
+						if err := emitBatch(); err != nil {
+							return err
+						}
+					}
+					if currentReservation != 0 {
+						engineReservation.release(currentReservation)
+						currentReservation = 0
+					}
+					genStart := time.Now()
+					doc, err := buildDocumentForTarget(raw, format, cfg.Projection, cfg.StorageLayout, false, &encoder)
+					if err != nil {
+						return fmt.Errorf("build document input row %d: %w", out.InputRows, err)
+					}
+					id := documentID(uint64(out.Rows + 1))
+					generationElapsed += time.Since(genStart)
+					out.Rows++
+					engineFallbackBatches.Add(1)
+					setEngineFallbackReason("row exceeds prepared document ceiling")
+					batchOrdinal++
+					fallbackBatch := preparedLoadBatch{
+						ordinal:             batchOrdinal,
+						ids:                 [][]byte{id},
+						docs:                [][]byte{doc},
+						logicalBytes:        int64(len(id) + len(doc)),
+						bypassEnginePrepare: true,
+					}
+					if err := emit(ctx, fallbackBatch); err != nil {
+						return err
+					}
+					ids, docs = nil, nil
+					logicalBytes = 0
+					return nil
+				}
 				if len(raw) > 128<<10 {
 					return fmt.Errorf("%w: document at input row %d exceeds prepared 128 KiB limit", collections.ErrPreparedInsertResourceLimit, out.InputRows)
 				}
@@ -1421,7 +1486,33 @@ func loadData(collection *collections.Collection, backend *backenddb.DB, cfg run
 					}
 				}
 			} else {
-				_, commitErr = collection.InsertBatch(batch.ids, batch.docs)
+				insertDocs := batch.docs
+				if format == collections.DocumentFormatTemplateV1 {
+					var encoded [][]byte
+					for i, doc := range batch.docs {
+						if len(doc) >= 4 && doc[0] == 'T' && doc[1] == 'D' && doc[2] == '1' && (doc[3] == 'D' || doc[3] == 'I' || doc[3] == 'H') {
+							continue
+						}
+						if encoded == nil {
+							encoded = append([][]byte(nil), batch.docs...)
+						}
+						enc, encErr := collections.EncodeTemplateV1DocumentJSON(doc)
+						if encErr != nil {
+							commitErr = encErr
+							break
+						}
+						encoded[i] = enc
+					}
+					if encoded != nil {
+						insertDocs = encoded
+					}
+				}
+				if commitErr == nil {
+					_, commitErr = collection.InsertBatch(batch.ids, insertDocs)
+					if commitErr == nil && engineTarget {
+						commitErr = collection.Flush()
+					}
+				}
 			}
 			commitEnd := time.Now()
 			engineCommitElapsed += commitEnd.Sub(start)
@@ -1524,10 +1615,10 @@ func loadData(collection *collections.Collection, backend *backenddb.DB, cfg run
 	if engineTarget {
 		out.EnginePreparePath = "prepared"
 	}
-	if engineFallbackReason != "" {
+	if reasonPtr := engineFallbackReason.Load(); reasonPtr != nil && *reasonPtr != "" {
 		out.EnginePreparePath = "mixed-or-fallback"
+		out.EngineFallbackReason = *reasonPtr
 	}
-	out.EngineFallbackReason = engineFallbackReason
 	out.EngineFallbackBatches = int(engineFallbackBatches.Load())
 	out.EnginePreparedBatches = enginePrepared
 	out.EngineCommittedBatches = engineCommitted
@@ -1879,8 +1970,6 @@ func collectionFormat(raw string) (collections.DocumentFormat, error) {
 		return collections.DocumentFormatJSON, nil
 	case "template-v1":
 		return collections.DocumentFormatTemplateV1, nil
-	case "bson":
-		return collections.DocumentFormatBSON, nil
 	default:
 		return "", fmt.Errorf("unsupported -format %q", raw)
 	}
@@ -2437,7 +2526,7 @@ func runPointReadBenchmark(reopen coldReopenFunc, cfg runConfig, rows int) (poin
 				return pointReadResult{}, fmt.Errorf("point-read materialize(row=%d): %w", rowNum, err)
 			}
 		}
-		if format != collections.DocumentFormatBSON && !json.Valid(checkDoc) {
+		if !json.Valid(checkDoc) {
 			return pointReadResult{}, fmt.Errorf("point-read Get(row=%d): invalid JSON", rowNum)
 		}
 		latencies[i] = elapsed

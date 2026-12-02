@@ -502,3 +502,219 @@ func TestJ1PreparedBatchFlushesAtSourceByteCeiling(t *testing.T) {
 		t.Fatalf("expected >=2 byte-flushed prepared batches, got path=%q batches=%d", res.Load.EnginePreparePath, res.Load.Batches)
 	}
 }
+
+func TestRowLayoutOutsidePreparedLimitsFallsBackToInsertBatch(t *testing.T) {
+	fixtureDir := filepath.Join("..", "..", "testdata", "bluesky")
+	baseLines := readFixtureLines(t, filepath.Join(fixtureDir, "file_0001.json"))
+
+	// Reference run using ordinary serial row-store JSON.
+	refCfg, err := parseRunFlags([]string{
+		"-data-dir", fixtureDir,
+		"-db-dir", t.TempDir(),
+		"-reset",
+		"-scale", "subset",
+		"-rows", itoa(len(baseLines)),
+		"-max-files", "1",
+		"-format", "json",
+		"-storage-layout", "row",
+		"-projection", "full",
+		"-queries", "all",
+		"-load-pipeline-depth", "0",
+		"-tries", "1",
+	})
+	if err != nil {
+		t.Fatalf("parseRunFlags ref: %v", err)
+	}
+	refRes, err := runTreeDBBenchmark(refCfg)
+	if err != nil {
+		t.Fatalf("runTreeDBBenchmark ref: %v", err)
+	}
+
+	for _, format := range []string{"json", "template-v1"} {
+		t.Run(format+"_batch_size_32768", func(t *testing.T) {
+			cfg, err := parseRunFlags([]string{
+				"-data-dir", fixtureDir,
+				"-db-dir", t.TempDir(),
+				"-reset",
+				"-scale", "subset",
+				"-rows", itoa(len(baseLines)),
+				"-max-files", "1",
+				"-format", format,
+				"-storage-layout", "row",
+				"-projection", "full",
+				"-queries", "all",
+				"-batch-size", "32768",
+				"-engine-prepare-depth", "1",
+				"-tries", "1",
+			})
+			if err != nil {
+				t.Fatalf("parseRunFlags: %v", err)
+			}
+			res, err := runTreeDBBenchmark(cfg)
+			if err != nil {
+				t.Fatalf("runTreeDBBenchmark: %v", err)
+			}
+			if res.DatasetSize != len(baseLines) {
+				t.Fatalf("dataset_size=%d want %d", res.DatasetSize, len(baseLines))
+			}
+			if res.Load.EnginePreparePath != "ordinary" {
+				t.Fatalf("engine_prepare_path=%q want ordinary", res.Load.EnginePreparePath)
+			}
+			for i := range refRes.Queries {
+				if res.Queries[i].ResultHash != refRes.Queries[i].ResultHash {
+					t.Fatalf("query %s hash mismatch", refRes.Queries[i].Name)
+				}
+			}
+		})
+
+		t.Run(format+"_load_pipeline_depth_2", func(t *testing.T) {
+			cfg, err := parseRunFlags([]string{
+				"-data-dir", fixtureDir,
+				"-db-dir", t.TempDir(),
+				"-reset",
+				"-scale", "subset",
+				"-rows", itoa(len(baseLines)),
+				"-max-files", "1",
+				"-format", format,
+				"-storage-layout", "row",
+				"-projection", "full",
+				"-queries", "all",
+				"-load-pipeline-depth", "2",
+				"-engine-prepare-depth", "1",
+				"-tries", "1",
+			})
+			if err != nil {
+				t.Fatalf("parseRunFlags: %v", err)
+			}
+			res, err := runTreeDBBenchmark(cfg)
+			if err != nil {
+				t.Fatalf("runTreeDBBenchmark: %v", err)
+			}
+			if res.DatasetSize != len(baseLines) {
+				t.Fatalf("dataset_size=%d want %d", res.DatasetSize, len(baseLines))
+			}
+			if res.Load.EnginePreparePath != "ordinary" {
+				t.Fatalf("engine_prepare_path=%q want ordinary", res.Load.EnginePreparePath)
+			}
+			for i := range refRes.Queries {
+				if res.Queries[i].ResultHash != refRes.Queries[i].ResultHash {
+					t.Fatalf("query %s hash mismatch", refRes.Queries[i].Name)
+				}
+			}
+		})
+	}
+
+	// Build a fixture containing a >128 KiB document (160 KiB string field)
+	// sandwiched between normal rows.
+	largePad := strings.Repeat("z", 160<<10)
+	largeDoc := `{"did":"did:plc:bigdoc","time_us":1700021600000000,"kind":"commit","commit":{"operation":"create","collection":"app.bsky.feed.post","record":{"text":"` + largePad + `"}}}`
+	largeLines := make([]string, 0, len(baseLines)+1)
+	largeLines = append(largeLines, baseLines[:2]...)
+	largeLines = append(largeLines, largeDoc)
+	largeLines = append(largeLines, baseLines[2:]...)
+	largeDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(largeDir, "file_0001.json"), []byte(strings.Join(largeLines, "\n")+"\n"), 0o644); err != nil {
+		t.Fatalf("write large-doc fixture: %v", err)
+	}
+
+	// Serial reference on the >128 KiB fixture.
+	largeRefCfg, err := parseRunFlags([]string{
+		"-data-dir", largeDir,
+		"-db-dir", t.TempDir(),
+		"-reset",
+		"-scale", "subset",
+		"-rows", itoa(len(largeLines)),
+		"-max-files", "1",
+		"-format", "json",
+		"-storage-layout", "row",
+		"-projection", "full",
+		"-queries", "all",
+		"-load-pipeline-depth", "0",
+		"-tries", "1",
+	})
+	if err != nil {
+		t.Fatalf("parseRunFlags large ref: %v", err)
+	}
+	largeRefRes, err := runTreeDBBenchmark(largeRefCfg)
+	if err != nil {
+		t.Fatalf("runTreeDBBenchmark large ref: %v", err)
+	}
+
+	wantLargeCanonical, err := canonicalJSON([]byte(largeDoc))
+	if err != nil {
+		t.Fatalf("canonicalJSON largeDoc: %v", err)
+	}
+
+	for _, format := range []string{"json", "template-v1"} {
+		t.Run(format+"_gt_128kib_doc", func(t *testing.T) {
+			dbDir := t.TempDir()
+			cfg, err := parseRunFlags([]string{
+				"-data-dir", largeDir,
+				"-db-dir", dbDir,
+				"-reset",
+				"-scale", "subset",
+				"-rows", itoa(len(largeLines)),
+				"-max-files", "1",
+				"-format", format,
+				"-storage-layout", "row",
+				"-projection", "full",
+				"-queries", "all",
+				"-batch-size", "16",
+				"-engine-prepare-depth", "1",
+				"-point-read-samples", itoa(len(largeLines)),
+				"-tries", "1",
+			})
+			if err != nil {
+				t.Fatalf("parseRunFlags: %v", err)
+			}
+			res, err := runTreeDBBenchmark(cfg)
+			if err != nil {
+				t.Fatalf("runTreeDBBenchmark: %v", err)
+			}
+			if res.DatasetSize != len(largeLines) {
+				t.Fatalf("dataset_size=%d want %d", res.DatasetSize, len(largeLines))
+			}
+			if res.Load.EngineFallbackBatches < 1 {
+				t.Fatalf("expected >=1 fallback batch for >128 KiB doc, got %+v", res.Load)
+			}
+			for i := range largeRefRes.Queries {
+				if res.Queries[i].ResultHash != largeRefRes.Queries[i].ResultHash {
+					t.Fatalf("query %s hash mismatch on >128 KiB fixture", largeRefRes.Queries[i].Name)
+				}
+			}
+
+			// Reopen and verify _id Get on the 160 KiB document (row 3).
+			backend, cleanup, err := openBackend(cfg)
+			if err != nil {
+				t.Fatalf("reopen backend: %v", err)
+			}
+			defer func() { _ = cleanup() }()
+			col, err := collections.NewCollectionManager(backend).OpenCollection(cfg.Collection)
+			if err != nil {
+				t.Fatalf("reopen collection: %v", err)
+			}
+			gotDoc, err := col.Get(documentID(3))
+			if err != nil {
+				t.Fatalf("col.Get(3): %v", err)
+			}
+			if format == "template-v1" && !json.Valid(gotDoc) {
+				mat, err := col.NewStoredDocumentJSONMaterializer()
+				if err != nil {
+					t.Fatalf("materializer: %v", err)
+				}
+				defer func() { _ = mat.Close() }()
+				gotDoc, err = mat.StoredDocumentJSON(gotDoc)
+				if err != nil {
+					t.Fatalf("StoredDocumentJSON: %v", err)
+				}
+			}
+			gotCanonical, err := canonicalJSON(gotDoc)
+			if err != nil {
+				t.Fatalf("canonicalJSON gotDoc: %v", err)
+			}
+			if string(gotCanonical) != string(wantLargeCanonical) {
+				t.Fatalf("col.Get(3) mismatch for >128 KiB doc (len got=%d want=%d)", len(gotCanonical), len(wantLargeCanonical))
+			}
+		})
+	}
+}
