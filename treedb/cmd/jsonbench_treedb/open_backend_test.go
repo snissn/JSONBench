@@ -71,3 +71,37 @@ func TestOpenBackendColumnStorePromotesFastProfileToDurableContract(t *testing.T
 		t.Fatal("command WAL disabled, want enabled")
 	}
 }
+
+func TestOpenBackendOptionsColumnStoreDefaultsValueLogToZSTD(t *testing.T) {
+	colOpts, err := openBackendOptions(runConfig{
+		DBDir:         t.TempDir(),
+		Profile:       "fast",
+		StorageLayout: storageLayoutColumnStoreFullPrepared,
+		DataRoot:      "fast",
+	})
+	if err != nil {
+		t.Fatalf("openBackendOptions(column-store): %v", err)
+	}
+	if colOpts.ValueLog.Compression != backenddb.ValueLogCompressionBlock {
+		t.Fatalf("column-store ValueLog.Compression=%v want block", colOpts.ValueLog.Compression)
+	}
+	if colOpts.ValueLog.BlockCodec != backenddb.ValueLogBlockZSTD {
+		t.Fatalf("column-store ValueLog.BlockCodec=%v want zstd", colOpts.ValueLog.BlockCodec)
+	}
+	if colOpts.ValueLog.AllowOuterLeafZSTD {
+		t.Fatal("column-store AllowOuterLeafZSTD=true want false so outer leaves remain on fast LZ4")
+	}
+
+	rowOpts, err := openBackendOptions(runConfig{
+		DBDir:         t.TempDir(),
+		Profile:       "fast",
+		StorageLayout: storageLayoutRow,
+		DataRoot:      "fast",
+	})
+	if err != nil {
+		t.Fatalf("openBackendOptions(row): %v", err)
+	}
+	if rowOpts.ValueLog.BlockCodec != backenddb.ValueLogBlockLZ4 {
+		t.Fatalf("row default ValueLog.BlockCodec=%v want lz4", rowOpts.ValueLog.BlockCodec)
+	}
+}
