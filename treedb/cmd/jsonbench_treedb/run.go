@@ -880,16 +880,20 @@ func scaleLabel(scale string, requestedRows, loadedRows int) string {
 	}
 }
 
-func openBackend(cfg runConfig) (*backenddb.DB, func() error, error) {
+func openBackendOptions(cfg runConfig) (treedb.Options, error) {
 	profile, err := parseProfile(cfg.Profile)
 	if err != nil {
-		return nil, nil, err
+		return treedb.Options{}, err
 	}
 	opts := treedb.OptionsFor(profile, cfg.DBDir)
 	compressed := cfg.DataRoot == "compressed"
 	if compressed {
 		opts.IndexOuterLeavesInValueLog = true
 		opts.IndexInternalBaseDelta = false
+	}
+	rowMode, err := effectiveRowCompression(cfg)
+	if err != nil {
+		return treedb.Options{}, err
 	}
 	if isColumnStoreLayout(cfg.StorageLayout) {
 		// Current typed-column publication requires durable command-WAL mode even
@@ -900,18 +904,32 @@ func openBackend(cfg runConfig) (*backenddb.DB, func() error, error) {
 		// leaf-log storage) stay in sync with the selected profile instead of
 		// pre-writing a partial config.
 		treedb.ApplyProfile(&opts, treedb.ProfileCommandWALDurable)
-	}
-	rowMode, err := effectiveRowCompression(cfg)
-	if err != nil {
-		return nil, nil, err
+		// Column-store retained payloads (JSON or template-v1) are written as
+		// grouped value-log frames. ProfileCommandWALDurable defaults ValueLog
+		// block compression to LZ4, which traps retained payloads on LZ4 instead
+		// of ZSTD (~30% larger value_vlog at identical load/point-read latency).
+		// Match OptionsForSemantic: use ZSTD for value_vlog while keeping
+		// outer-leaf pages on fast LZ4 (AllowOuterLeafZSTD remains false).
+		if rowMode == collections.RowStoreCompressionDefaultLZ4 {
+			opts.ValueLog.Compression = treedb.ValueLogCompressionBlock
+			opts.ValueLog.BlockCodec = treedb.ValueLogBlockZSTD
+		}
 	}
 	if rowMode != collections.RowStoreCompressionDefaultLZ4 {
 		if err := collections.ConfigureRowStoreStorage(&opts, rowMode, cfg.RowMicroblockBytes); err != nil {
-			return nil, nil, err
+			return treedb.Options{}, err
 		}
 		if opts.IndexOuterLeavesInValueLog {
 			opts.IndexInternalBaseDelta = false
 		}
+	}
+	return opts, nil
+}
+
+func openBackend(cfg runConfig) (*backenddb.DB, func() error, error) {
+	opts, err := openBackendOptions(cfg)
+	if err != nil {
+		return nil, nil, err
 	}
 	return treedb.OpenBackendWithCachedLeafLog(opts)
 }
