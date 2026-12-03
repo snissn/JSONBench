@@ -2,9 +2,10 @@ package main
 
 import (
 	"context"
-	"encoding/json"
 	"os"
 	"sync"
+
+	"github.com/tidwall/gjson"
 )
 
 const (
@@ -83,7 +84,7 @@ func startParallelFileReaders(ctx context.Context, files []string, maxInputLineB
 					if subCtx.Err() != nil {
 						return errStopScan
 					}
-					ok := json.Valid(raw)
+					ok := gjson.ValidBytes(raw)
 					slab = append(slab, raw...)
 					lens = append(lens, uint32(len(raw)))
 					valid = append(valid, ok)

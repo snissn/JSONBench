@@ -3,7 +3,6 @@ package main
 import (
 	"bufio"
 	"bytes"
-	"compress/gzip"
 	"context"
 	"crypto/sha256"
 	"encoding/binary"
@@ -24,6 +23,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/snissn/compress/gzip"
 	treedb "github.com/snissn/gomap/TreeDB"
 	"github.com/snissn/gomap/TreeDB/collections"
 	backenddb "github.com/snissn/gomap/TreeDB/db"
@@ -1339,7 +1339,7 @@ func loadData(collection *collections.Collection, backend *backenddb.DB, cfg run
 			}
 			out.InputRows++
 			if !prevalidated {
-				isValid = json.Valid(raw)
+				isValid = gjson.ValidBytes(raw)
 			}
 			if !isValid {
 				if cfg.AllowErrors {
@@ -1826,7 +1826,7 @@ func scanInputFile(path string, maxInputLineBytes int, fn func(raw []byte) error
 	var reader io.Reader = file
 	var gz *gzip.Reader
 	if strings.HasSuffix(path, ".gz") {
-		gz, err = gzip.NewReader(file)
+		gz, err = gzip.NewReader(bufio.NewReaderSize(file, 256<<10))
 		if err != nil {
 			return 0, compressedBytes, err
 		}
