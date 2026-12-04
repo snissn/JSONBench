@@ -56,9 +56,11 @@ type runConfig struct {
 	LoadPipelineDepth          int
 	LoadReaders                int
 	LoadWorkers                int
-	EnginePrepareDepth         int
-	EnginePrepareMaxBytes      int64
-	RowCompression             string
+	EnginePrepareDepth       int
+	EnginePrepareMaxBytes    int64
+	OrdinaryInsertBatch      bool
+	SkipLoad                 bool
+	RowCompression           string
 	RowDictID                  uint64
 	RowMicroblocks             bool
 	RowMicroblockBytes         int
@@ -71,9 +73,11 @@ type runConfig struct {
 	DataRoot                   string
 	Collection                 string
 	Checkpoint                 bool
-	CompactAfterLoad           bool
-	CompactBatchSize           int
-	ValidateReconstruction     bool
+	CompactAfterLoad         bool
+	CompactBatchSize         int
+	TargetMergedPartRows     int
+	LoadMergeIntervalBatches int
+	ValidateReconstruction   bool
 	AllowErrors                bool
 	Tries                      int
 	Progress                   bool
@@ -184,13 +188,16 @@ type loadResult struct {
 	AggregateMetadataBytes             int64              `json:"aggregate_metadata_bytes,omitempty"`
 	AggregateMetadataSharedAppendBytes int64              `json:"aggregate_metadata_shared_append_bytes,omitempty"`
 	InsertStats                        *insertStatsResult `json:"insert_stats,omitempty"`
-	FlushSec                           float64            `json:"flush_seconds"`
-	CheckpointSec                      float64            `json:"checkpoint_seconds,omitempty"`
-	WallSec                            float64            `json:"wall_seconds"`
-	RowsPerSec                         float64            `json:"rows_per_second"`
-	BytesRead                          int64              `json:"bytes_read"`
-	CompressedBytes                    int64              `json:"compressed_bytes"`
-	SourceCanonicalJSONHash            string             `json:"source_canonical_json_hash,omitempty"`
+	FlushSec                           float64                      `json:"flush_seconds"`
+	CheckpointSec                      float64                      `json:"checkpoint_seconds,omitempty"`
+	LoadMergeCount                     int                          `json:"load_merge_count,omitempty"`
+	LoadMergeSec                       float64                      `json:"load_merge_seconds,omitempty"`
+	WallSec                            float64                      `json:"wall_seconds"`
+	RowsPerSec                         float64                      `json:"rows_per_second"`
+	BytesRead                          int64                        `json:"bytes_read"`
+	CompressedBytes                    int64                        `json:"compressed_bytes"`
+	SourceCanonicalJSONHash            string                       `json:"source_canonical_json_hash,omitempty"`
+	supersededRefs                     []collections.ColumnAssetRef `json:"-"`
 }
 
 type storageResult struct {
@@ -307,9 +314,10 @@ func parseRunFlags(args []string) (runConfig, error) {
 		Profile:               "fast",
 		DataRoot:              "fast",
 		Collection:            defaultCollectionName,
-		Checkpoint:            true,
-		CompactBatchSize:      defaultBatchSize,
-		Tries:                 1,
+		Checkpoint:               true,
+		CompactBatchSize:         defaultBatchSize,
+		LoadMergeIntervalBatches: -1,
+		Tries:                    1,
 		Queries:               append([]string(nil), jsonBenchQueryNames...),
 	}
 	var queryList string
@@ -336,6 +344,8 @@ func parseRunFlags(args []string) (runConfig, error) {
 	fs.IntVar(&cfg.LoadWorkers, "load-workers", cfg.LoadWorkers, "Parallel input file decompression/parse workers (0=auto min(GOMAXPROCS,len(files)), 1=serial)")
 	fs.IntVar(&cfg.EnginePrepareDepth, "engine-prepare-depth", cfg.EnginePrepareDepth, "Engine batches prepared ahead of ordered commit (0 or 1)")
 	fs.Int64Var(&cfg.EnginePrepareMaxBytes, "engine-prepare-max-bytes", cfg.EnginePrepareMaxBytes, "Total in-flight source, prepared batch, and ordered-commit reservation bytes")
+	fs.BoolVar(&cfg.OrdinaryInsertBatch, "ordinary-insert-batch", false, "Use ordinary Collection.InsertBatch instead of PreparedInsertBatch (allows >16384 batch sizes and >64 MiB index bases for 100M+ scale)")
+	fs.BoolVar(&cfg.SkipLoad, "skip-load", false, "Open existing -db-dir collection and run query-ready preparation + queries without reloading")
 	fs.StringVar(&cfg.RowCompression, "row-compression", "", "Row-store compression preset: default, outer-zstd, outer-dict-zstd, microblock-zstd, or microblock-dict-zstd")
 	fs.Uint64Var(&cfg.RowDictID, "row-dict-id", 0, "Optional dictionary ID hint for dictionary-compressed row-store presets (0=auto)")
 	fs.BoolVar(&cfg.RowMicroblocks, "row-microblocks", cfg.RowMicroblocks, "Configure packed grouped value-log row micro-blocks with pointer-only B+Tree leaves (maps to -row-compression microblock-zstd when -row-compression is default)")
@@ -351,6 +361,8 @@ func parseRunFlags(args []string) (runConfig, error) {
 	fs.BoolVar(&cfg.Checkpoint, "checkpoint", cfg.Checkpoint, "Checkpoint after loading")
 	fs.BoolVar(&cfg.CompactAfterLoad, "compact-after-load", false, "Run full TreeDB maintenance compaction after loading and before query timing")
 	fs.IntVar(&cfg.CompactBatchSize, "compact-batch-size", cfg.CompactBatchSize, "Value-log rewrite pointer-swap batch size for -compact-after-load")
+	fs.IntVar(&cfg.TargetMergedPartRows, "target-merged-part-rows", cfg.TargetMergedPartRows, "Target rows per merged column-store generation during compaction (0=auto)")
+	fs.IntVar(&cfg.LoadMergeIntervalBatches, "load-merge-interval-batches", cfg.LoadMergeIntervalBatches, "Periodic insert-only column-store merge interval during load in batches (-1=auto before manifest limit, 0=disabled)")
 	fs.BoolVar(&cfg.ValidateReconstruction, "validate-reconstruction", false, "Validate full-data column-store reconstruction by hashing source JSON against materialized stored JSON")
 	fs.BoolVar(&cfg.AllowErrors, "allow-errors", false, "Skip malformed JSON input rows; intended for apples-to-apples comparison with ClickHouse allow-errors loads")
 	fs.IntVar(&cfg.Tries, "tries", cfg.Tries, "Query attempts per query")
@@ -455,7 +467,7 @@ func parseRunFlags(args []string) (runConfig, error) {
 			return cfg, err
 		}
 	}
-	if isFullPreparedColumnStoreLayout(cfg.StorageLayout) && enginePreparationTargetConfig(cfg) {
+	if !cfg.OrdinaryInsertBatch && isFullPreparedColumnStoreLayout(cfg.StorageLayout) && enginePreparationTargetConfig(cfg) {
 		if cfg.EnginePrepareMaxBytes <= 0 || cfg.LoadPipelineDepth > 1 || cfg.EnginePrepareDepth == 1 && cfg.LoadPipelineDepth != 1 {
 			return cfg, errors.New("target engine preparation requires a positive byte limit, input depth at most 1, and input depth 1 when engine depth is 1")
 		}
@@ -556,44 +568,54 @@ func runTreeDBBenchmarkWithOpener(cfg runConfig, open backendOpener) (runResult,
 	}()
 
 	manager := collections.NewCollectionManager(backend)
-	collection, err := createCollection(manager, cfg)
-	if err != nil {
-		return runResult{}, err
-	}
-	files, err := inputFiles(cfg.DataDir, cfg.MaxFiles)
-	if err != nil {
-		return runResult{}, err
-	}
-	loadProf, err := startPhaseProfile(cfg.LoadProfileDir, "load")
-	if err != nil {
-		return runResult{}, err
-	}
-	load, err := loadData(collection, backend, cfg, files)
+	var collection *collections.Collection
+	var load loadResult
 	var loadProfileFiles *phaseProfileFiles
-	if loadProf != nil {
-		pf, profErr := loadProf.Stop(cfg.LoadProfileDir, "load")
-		if pf.Phase != "" {
-			loadProfileFiles = &pf
-		}
-		err = errors.Join(err, profErr)
-	}
-	if err != nil {
-		return runResult{}, err
-	}
-	if cfg.AllowErrors {
-		if load.InputRows != cfg.Rows {
-			return runResult{}, fmt.Errorf("processed %d input rows and loaded %d valid rows, requested %d from %s; point -data-dir at enough data or lower -rows", load.InputRows, load.Rows, cfg.Rows, cfg.DataDir)
-		}
-	} else if load.Rows != cfg.Rows {
-		return runResult{}, fmt.Errorf("loaded %d rows, requested %d from %s; point -data-dir at enough data or lower -rows", load.Rows, cfg.Rows, cfg.DataDir)
-	}
 	var compaction *compactionResult
-	if cfg.CompactAfterLoad {
-		compact, err := compactLoadedData(context.Background(), collection, backend, cfg, load.Rows)
+	if cfg.SkipLoad {
+		collection, err = manager.OpenCollection(cfg.Collection)
+		if err != nil {
+			return runResult{}, fmt.Errorf("open existing collection for -skip-load: %w", err)
+		}
+		load.Rows = cfg.Rows
+	} else {
+		collection, err = createCollection(manager, cfg)
 		if err != nil {
 			return runResult{}, err
 		}
-		compaction = &compact
+		files, err := inputFiles(cfg.DataDir, cfg.MaxFiles)
+		if err != nil {
+			return runResult{}, err
+		}
+		loadProf, err := startPhaseProfile(cfg.LoadProfileDir, "load")
+		if err != nil {
+			return runResult{}, err
+		}
+		load, err = loadData(collection, backend, cfg, files)
+		if loadProf != nil {
+			pf, profErr := loadProf.Stop(cfg.LoadProfileDir, "load")
+			if pf.Phase != "" {
+				loadProfileFiles = &pf
+			}
+			err = errors.Join(err, profErr)
+		}
+		if err != nil {
+			return runResult{}, err
+		}
+		if cfg.AllowErrors {
+			if load.InputRows != cfg.Rows {
+				return runResult{}, fmt.Errorf("processed %d input rows and loaded %d valid rows, requested %d from %s; point -data-dir at enough data or lower -rows", load.InputRows, load.Rows, cfg.Rows, cfg.DataDir)
+			}
+		} else if load.Rows != cfg.Rows {
+			return runResult{}, fmt.Errorf("loaded %d rows, requested %d from %s; point -data-dir at enough data or lower -rows", load.Rows, cfg.Rows, cfg.DataDir)
+		}
+		if cfg.CompactAfterLoad {
+			compact, err := compactLoadedData(context.Background(), collection, backend, cfg, load.Rows, load.supersededRefs)
+			if err != nil {
+				return runResult{}, err
+			}
+			compaction = &compact
+		}
 	}
 	var reopenBeforePrepSec float64
 	if cfg.QueryMode == queryModeFirstTouchAfterOpen || isFullPreparedColumnStoreLayout(cfg.StorageLayout) {
@@ -780,7 +802,20 @@ func validateQueryModeAttempts(queryMode string, tries int) error {
 	return nil
 }
 
-func compactLoadedData(ctx context.Context, collection *collections.Collection, backend *backenddb.DB, cfg runConfig, rows int) (compactionResult, error) {
+func effectiveTargetMergedPartRows(cfg runConfig) int {
+	if cfg.TargetMergedPartRows > 0 {
+		return cfg.TargetMergedPartRows
+	}
+	if cfg.Rows >= 200_000_000 {
+		return 2_000_000
+	}
+	if cfg.Rows >= 20_000_000 {
+		return 512_000
+	}
+	return collections.DefaultTargetMergedPartRows
+}
+
+func compactLoadedData(ctx context.Context, collection *collections.Collection, backend *backenddb.DB, cfg runConfig, rows int, priorSupersededRefs []collections.ColumnAssetRef) (compactionResult, error) {
 	out := compactionResult{Enabled: true}
 	wallStart := time.Now()
 
@@ -791,23 +826,28 @@ func compactLoadedData(ctx context.Context, collection *collections.Collection, 
 	out.StorageBefore = storageBefore
 
 	var supersededRefs []collections.ColumnAssetRef
+	if len(priorSupersededRefs) > 0 {
+		supersededRefs = append(supersededRefs, priorSupersededRefs...)
+	}
 	if isColumnStoreLayout(cfg.StorageLayout) {
 		mergeStats, err := collection.ColumnStoreCompact(ctx, collections.ColumnStoreCompactOptions{
 			MergeInsertOnlyParts:   true,
-			TargetMergedPartRows:   collections.DefaultTargetMergedPartRows,
+			TargetMergedPartRows:   effectiveTargetMergedPartRows(cfg),
 			TypedColumnCompression: collections.ColumnStoreTypedColumnCompressionZSTD,
 		})
 		if err != nil {
 			return out, fmt.Errorf("column store insert-only part merge: %w", err)
 		}
 		if mergeStats.Compacted && len(mergeStats.SupersededRefs) > 0 {
+			supersededRefs = append(supersededRefs, mergeStats.SupersededRefs...)
+		}
+		if len(supersededRefs) > 0 {
 			rwStats, err := collection.ColumnAssetRewrite(ctx, collections.ColumnAssetRewriteOptions{
-				CandidateRefs: mergeStats.SupersededRefs,
+				CandidateRefs: supersededRefs,
 			})
 			if err != nil {
 				return out, fmt.Errorf("column asset rewrite after merge: %w", err)
 			}
-			supersededRefs = append(supersededRefs, mergeStats.SupersededRefs...)
 			supersededRefs = append(supersededRefs, rwStats.SupersededRefs...)
 			if backend != nil {
 				if err := backend.Checkpoint(); err != nil {
@@ -1043,12 +1083,12 @@ func loadData(collection *collections.Collection, backend *backenddb.DB, cfg run
 	retainedEncoding, _ := collections.ColumnRetainedPayloadEncodingStatus(collection.Meta().Options.ColumnStore)
 	// Direct programmatic configs with an unset limit keep the historical
 	// ordinary path. Parsed target CLI configs require a positive limit.
-	engineTarget := (cfg.EnginePrepareMaxBytes > 0 &&
+	engineTarget := !cfg.OrdinaryInsertBatch && ((cfg.EnginePrepareMaxBytes > 0 &&
 		((isShreddedPreparedColumnLayout(cfg.StorageLayout) && cfg.Projection == "full" && format == collections.DocumentFormatJSON &&
 			retainedEncoding == string(collections.ColumnRetainedPayloadEncodingSemanticStreamV1)) ||
 			(isRowWithColumnSidecarsLayout(cfg.StorageLayout) && cfg.Projection == "full" &&
 				(format == collections.DocumentFormatJSON || format == collections.DocumentFormatTemplateV1)))) ||
-		rowPreparedPathCompatible(cfg)
+		rowPreparedPathCompatible(cfg))
 	effectiveLoadWorkers := cfg.LoadWorkers
 	if effectiveLoadWorkers <= 0 {
 		if cfg.LoadReaders > 1 {
@@ -1513,6 +1553,16 @@ func loadData(collection *collections.Collection, backend *backenddb.DB, cfg run
 		return emitBatch()
 	}
 
+	targetMergedPartRows := effectiveTargetMergedPartRows(cfg)
+	loadMergeEnabled := isColumnStoreLayout(cfg.StorageLayout) && cfg.LoadMergeIntervalBatches != 0
+	estimatedManifestRecords := 4
+	unmergedBatches := 0
+	unmergedRows := 0
+	mergedParts := 0
+	loadMergeCount := 0
+	var loadMergeElapsed time.Duration
+	var loadSupersededRefs []collections.ColumnAssetRef
+
 	pipelineStats, err := runPreparedLoadPipeline(
 		context.Background(),
 		cfg.LoadPipelineDepth,
@@ -1598,6 +1648,64 @@ func loadData(collection *collections.Collection, backend *backenddb.DB, cfg run
 			insertStats.add(lastInsertStats)
 			aggregateMetadataAccounting.addInsertStats(lastInsertStats)
 			batches++
+			if loadMergeEnabled {
+				unmergedBatches++
+				unmergedRows += len(batch.ids)
+				estimatedManifestRecords += 5
+				shouldMerge := false
+				if cfg.LoadMergeIntervalBatches > 0 {
+					shouldMerge = unmergedBatches >= cfg.LoadMergeIntervalBatches
+				} else {
+					shouldMerge = estimatedManifestRecords >= 3200 && unmergedBatches >= 32
+				}
+				if shouldMerge {
+					for _, sealReceipt := range pendingSeals {
+						if waitErr := sealReceipt.Wait(context.Background()); waitErr != nil {
+							return waitErr
+						}
+					}
+					pendingSeals = nil
+					if flushErr := collection.Flush(); flushErr != nil {
+						return fmt.Errorf("periodic load flush before column store merge: %w", flushErr)
+					}
+					if backend != nil {
+						if ckptErr := backend.Checkpoint(); ckptErr != nil {
+							return fmt.Errorf("periodic load checkpoint before column store merge: %w", ckptErr)
+						}
+					}
+					mergeStart := time.Now()
+					mergeStats, mergeErr := collection.ColumnStoreCompact(context.Background(), collections.ColumnStoreCompactOptions{
+						MergeInsertOnlyParts:   true,
+						TargetMergedPartRows:   targetMergedPartRows,
+						TypedColumnCompression: collections.ColumnStoreTypedColumnCompressionZSTD,
+					})
+					mergeDur := time.Since(mergeStart)
+					loadMergeElapsed += mergeDur
+					if mergeErr != nil {
+						return fmt.Errorf("periodic load column store merge: %w", mergeErr)
+					}
+					loadMergeCount++
+					if cfg.Progress {
+						fmt.Fprintf(os.Stderr, "mid-load merge #%d at %d rows: compacted=%d rows in %.2fs (manifest_after=%d)\n",
+							loadMergeCount, out.Rows, mergeStats.RowsCompacted, mergeDur.Seconds(), mergeStats.ManifestRecordsAfter)
+					}
+					if len(mergeStats.SupersededRefs) > 0 {
+						loadSupersededRefs = append(loadSupersededRefs, mergeStats.SupersededRefs...)
+					}
+					if mergeStats.ManifestRecordsAfter > 0 {
+						estimatedManifestRecords = mergeStats.ManifestRecordsAfter
+					} else {
+						addedParts := (unmergedRows + targetMergedPartRows - 1) / targetMergedPartRows
+						if addedParts < 1 {
+							addedParts = 1
+						}
+						mergedParts += addedParts
+						estimatedManifestRecords = mergedParts*5 + 4
+					}
+					unmergedBatches = 0
+					unmergedRows = 0
+				}
+			}
 			return nil
 		},
 		func(batch preparedLoadBatch) {
@@ -1737,6 +1845,9 @@ func loadData(collection *collections.Collection, backend *backenddb.DB, cfg run
 	aggregateMetadataAccounting.apply(&out)
 	out.FlushSec = flushElapsed.Seconds()
 	out.CheckpointSec = checkpointElapsed.Seconds()
+	out.LoadMergeCount = loadMergeCount
+	out.LoadMergeSec = loadMergeElapsed.Seconds()
+	out.supersededRefs = loadSupersededRefs
 	out.WallSec = wallElapsed.Seconds()
 	if out.Rows > 0 && wallElapsed > 0 {
 		out.RowsPerSec = float64(out.Rows) / wallElapsed.Seconds()
