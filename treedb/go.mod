@@ -4,7 +4,7 @@ go 1.26
 
 require (
 	github.com/snissn/compress v1.18.2-snissn.0.0.20261203233001-1af3eefefaf5
-	github.com/snissn/gomap v0.6.2-0.20261203225840-bacd64786882
+	github.com/snissn/gomap v0.6.2-0.20261204042358-7b14c684e2d4
 	github.com/tidwall/gjson v1.14.3
 )
 
