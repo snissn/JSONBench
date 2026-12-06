@@ -354,7 +354,7 @@ func parseRunFlags(args []string) (runConfig, error) {
 	fs.BoolVar(&cfg.RowMicroblocks, "row-microblocks", cfg.RowMicroblocks, "Configure packed grouped value-log row micro-blocks with pointer-only B+Tree leaves (maps to -row-compression microblock-zstd when -row-compression is default)")
 	fs.IntVar(&cfg.RowMicroblockBytes, "row-microblock-bytes", cfg.RowMicroblockBytes, "Target compressed byte size per packed row micro-block when row micro-blocks are enabled")
 	fs.IntVar(&cfg.PointReadSamples, "point-read-samples", cfg.PointReadSamples, "Number of deterministic live document IDs to benchmark via Collection.Get after queries finish (0=disabled)")
-	fs.Int64Var(&cfg.QueryReadyMaxInFlightBytes, "query-ready-max-in-flight-bytes", cfg.QueryReadyMaxInFlightBytes, "Memory bound for PrepareQueryReadyColumnGeneration in bytes (0=engine default)")
+	fs.Int64Var(&cfg.QueryReadyMaxInFlightBytes, "query-ready-max-in-flight-bytes", cfg.QueryReadyMaxInFlightBytes, "Memory bound for PrepareQueryReadyColumnGeneration in bytes (0=auto: engine default below 50M rows, 8 GiB at 50M-500M rows, 64 GiB at >=500M rows)")
 	fs.StringVar(&cfg.Profile, "profile", cfg.Profile, "TreeDB profile: fast, wal_on_fast, durable, bench")
 	fs.StringVar(&cfg.LoadProfileDir, "load-profile-dir", "", "Directory for load-phase CPU and delta allocs pprof artifacts; disabled when empty")
 	fs.StringVar(&cfg.PrepareProfileDir, "prepare-profile-dir", "", "Directory for query-ready preparation CPU and delta allocs pprof artifacts; disabled when empty")
@@ -450,6 +450,7 @@ func parseRunFlags(args []string) (runConfig, error) {
 	if cfg.QueryReadyMaxInFlightBytes < 0 {
 		return cfg, errors.New("-query-ready-max-in-flight-bytes must be non-negative")
 	}
+	cfg.QueryReadyMaxInFlightBytes = effectiveQueryReadyMaxInFlightBytes(cfg)
 	if cfg.EnginePrepareDepth < 0 || cfg.EnginePrepareDepth > 1 {
 		return cfg, errors.New("-engine-prepare-depth requires 0 or 1")
 	}
@@ -661,7 +662,7 @@ func runTreeDBBenchmarkWithOpener(cfg runConfig, open backendOpener) (runResult,
 		}
 		prepStart := time.Now()
 		queryReadyPreparation, err = collection.PrepareQueryReadyColumnGeneration(context.Background(), collections.QueryReadyColumnPreparationOptions{
-			MaxInFlightBytes: cfg.QueryReadyMaxInFlightBytes,
+			MaxInFlightBytes: effectiveQueryReadyMaxInFlightBytes(cfg),
 		})
 		queryReadyPrepareSec = seconds(time.Since(prepStart))
 		if prepProf != nil {
@@ -815,6 +816,24 @@ func validateQueryModeAttempts(queryMode string, tries int) error {
 	return nil
 }
 
+const (
+	defaultQueryReadyMaxInFlightBytes100M  int64 = 8 << 30
+	defaultQueryReadyMaxInFlightBytes1000M int64 = 64 << 30
+)
+
+func effectiveQueryReadyMaxInFlightBytes(cfg runConfig) int64 {
+	if cfg.QueryReadyMaxInFlightBytes > 0 {
+		return cfg.QueryReadyMaxInFlightBytes
+	}
+	if cfg.Rows >= 500_000_000 {
+		return defaultQueryReadyMaxInFlightBytes1000M
+	}
+	if cfg.Rows >= 50_000_000 {
+		return defaultQueryReadyMaxInFlightBytes100M
+	}
+	return 0
+}
+
 func effectiveTargetMergedPartRows(cfg runConfig) int {
 	if cfg.TargetMergedPartRows > 0 {
 		return cfg.TargetMergedPartRows
@@ -905,10 +924,20 @@ func compactLoadedData(ctx context.Context, collection *collections.Collection, 
 		if err := collection.AdvanceColumnAssetDurableFallback(ctx); err != nil {
 			return out, fmt.Errorf("advance column asset durable fallback: %w", err)
 		}
-		if _, err := collection.ColumnAssetGC(ctx, collections.ColumnAssetGCOptions{
-			CandidateRefs: supersededRefs,
-		}); err != nil {
-			return out, fmt.Errorf("column asset gc after compaction: %w", err)
+		gcDry, err := collection.ColumnAssetGC(ctx, collections.ColumnAssetGCOptions{
+			DryRun:         true,
+			SegmentDetails: true,
+		})
+		if err != nil {
+			return out, fmt.Errorf("plan column asset gc after compaction: %w", err)
+		}
+		remainingCandidates := filterExistingColumnAssetRefs(supersededRefs, gcDry.Plan.SegmentEntries)
+		if len(remainingCandidates) > 0 || gcDry.SegmentsEligible > 0 {
+			if _, err := collection.ColumnAssetGC(ctx, collections.ColumnAssetGCOptions{
+				CandidateRefs: remainingCandidates,
+			}); err != nil {
+				return out, fmt.Errorf("column asset gc after compaction: %w", err)
+			}
 		}
 	}
 
@@ -919,6 +948,29 @@ func compactLoadedData(ctx context.Context, collection *collections.Collection, 
 	out.StorageAfter = storageAfter
 	out.WallSec = time.Since(wallStart).Seconds()
 	return out, nil
+}
+
+func filterExistingColumnAssetRefs(refs []collections.ColumnAssetRef, segments []collections.ColumnAssetReachabilitySegmentEntry) []collections.ColumnAssetRef {
+	if len(refs) == 0 || len(segments) == 0 {
+		return nil
+	}
+	existing := make(map[uint32]struct{}, len(segments))
+	for _, seg := range segments {
+		if seg.Status == collections.ColumnAssetReachabilitySegmentMissing {
+			continue
+		}
+		existing[seg.FileID] = struct{}{}
+	}
+	if len(existing) == 0 {
+		return nil
+	}
+	filtered := make([]collections.ColumnAssetRef, 0, len(refs))
+	for _, ref := range refs {
+		if _, ok := existing[ref.FileID]; ok {
+			filtered = append(filtered, ref)
+		}
+	}
+	return filtered
 }
 
 func scaleLabel(scale string, requestedRows, loadedRows int) string {
