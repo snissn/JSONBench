@@ -3,8 +3,8 @@ module jsonbench-treedb
 go 1.26
 
 require (
-	github.com/snissn/compress v1.20.5-snissn.0
-	github.com/snissn/gomap v0.6.2-0.20261205193434-1682c94026b6
+	github.com/snissn/compress v1.20.5-snissn.1
+	github.com/snissn/gomap v0.6.2-0.20261206090837-a913fe593ca1
 	github.com/tidwall/gjson v1.14.3
 )
 
@@ -14,7 +14,7 @@ require (
 	github.com/cespare/xxhash/v2 v2.3.0 // indirect
 	github.com/klauspost/cpuid/v2 v2.2.10 // indirect
 	github.com/snissn/go-crc32-asm v0.0.0-20261024205709-cf438531a0f2 // indirect
-	github.com/snissn/lz4/v4 v4.1.36-snissn.0 // indirect
+	github.com/snissn/lz4/v4 v4.1.36-snissn.1 // indirect
 	github.com/tidwall/btree v1.8.1 // indirect
 	github.com/tidwall/match v1.1.1 // indirect
 	github.com/tidwall/pretty v1.2.0 // indirect
