@@ -888,12 +888,15 @@ func compactLoadedData(ctx context.Context, collection *collections.Collection, 
 				CandidateRefs: supersededRefs,
 			})
 			if err != nil {
-				return out, fmt.Errorf("column asset rewrite after merge: %w", err)
-			}
-			supersededRefs = append(supersededRefs, rwStats.SupersededRefs...)
-			if backend != nil {
-				if err := backend.Checkpoint(); err != nil {
-					return out, fmt.Errorf("checkpoint after column asset rewrite: %w", err)
+				if !canDeferColumnAssetRewriteToCompactStorage(err, rwStats.Plan) {
+					return out, fmt.Errorf("column asset rewrite after merge: %w", err)
+				}
+			} else {
+				supersededRefs = append(supersededRefs, rwStats.SupersededRefs...)
+				if backend != nil {
+					if err := backend.Checkpoint(); err != nil {
+						return out, fmt.Errorf("checkpoint after column asset rewrite: %w", err)
+					}
 				}
 			}
 		}
@@ -958,6 +961,18 @@ func compactLoadedData(ctx context.Context, collection *collections.Collection, 
 	out.StorageAfter = storageAfter
 	out.WallSec = time.Since(wallStart).Seconds()
 	return out, nil
+}
+
+func canDeferColumnAssetRewriteToCompactStorage(err error, plan collections.ColumnAssetReachabilityPlan) bool {
+	if !errors.Is(err, collections.ErrColumnAssetReachabilityIncomplete) {
+		return false
+	}
+	return plan.Segments.Unknown > 0 &&
+		plan.Refs.Uncertain == 0 &&
+		plan.Segments.Missing == 0 &&
+		plan.Segments.OutOfBoundsRefs == 0 &&
+		plan.Segments.QuarantineSegmentMismatches == 0 &&
+		plan.MappedResources.UnconvertiblePins == 0
 }
 
 func filterExistingColumnAssetRefs(refs []collections.ColumnAssetRef, segments []collections.ColumnAssetReachabilitySegmentEntry) []collections.ColumnAssetRef {
