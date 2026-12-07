@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -397,6 +398,68 @@ func TestRunTreeDBBenchmarkEnginePrepareResourceLimitFailsClosed(t *testing.T) {
 		t.Fatalf("load error=%v, want resource limit", err)
 	}
 	assertNoRowAfterRejectedEnginePrepare(t, cfg)
+}
+
+func TestRunTreeDBBenchmarkPreparedCommitResourceLimitFallsBack(t *testing.T) {
+	const engineByteLimit = 9 << 29
+	dataDir := writeMalformedJSONBenchFixture(t)
+	cfg := malformedJSONBenchRunConfig(t, dataDir)
+	cfg.AllowErrors = true
+	cfg.BatchSize = 1
+	cfg.LoadPipelineDepth = 1
+	cfg.EnginePrepareDepth = 1
+	cfg.EnginePrepareMaxBytes = engineByteLimit
+
+	t.Run("pre_wal_resource_limit_falls_back", func(t *testing.T) {
+		runCfg := cfg
+		runCfg.DBDir = t.TempDir()
+		origCommit := commitPreparedInsertBatch
+		t.Cleanup(func() { commitPreparedInsertBatch = origCommit })
+		calls := 0
+		commitPreparedInsertBatch = func(prepared *collections.PreparedInsertBatch) ([][]byte, collections.PreparedInsertSealReceipt, error) {
+			calls++
+			if calls == 1 {
+				prepared.Abandon()
+				return nil, collections.PreparedInsertSealReceipt{}, fmt.Errorf("%w: dictionary-compressed leaf record", collections.ErrPreparedInsertResourceLimit)
+			}
+			return prepared.CommitWithSealReceipt()
+		}
+
+		result, err := runTreeDBBenchmark(runCfg)
+		if err != nil {
+			t.Fatalf("runTreeDBBenchmark fallback failed: %v", err)
+		}
+		if result.Load.Rows != 2 || result.Load.Batches != 2 {
+			t.Fatalf("load rows/batches=%+v, want 2/2", result.Load)
+		}
+		if result.Load.EnginePreparedBatches != 2 ||
+			result.Load.EngineCommittedBatches != 1 ||
+			result.Load.EngineFallbackBatches != 1 ||
+			result.Load.EnginePreparePath != "mixed-or-fallback" ||
+			!strings.Contains(result.Load.EngineFallbackReason, "dictionary-compressed leaf record") {
+			t.Fatalf("unexpected fallback accounting=%+v", result.Load)
+		}
+		if result.Reconstruction == nil || !result.Reconstruction.Valid || result.Reconstruction.Rows != 2 {
+			t.Fatalf("reconstruction=%+v, want valid 2 rows", result.Reconstruction)
+		}
+	})
+
+	t.Run("ambiguous_commit_does_not_fall_back", func(t *testing.T) {
+		runCfg := cfg
+		runCfg.DBDir = t.TempDir()
+		origCommit := commitPreparedInsertBatch
+		t.Cleanup(func() { commitPreparedInsertBatch = origCommit })
+		commitPreparedInsertBatch = func(prepared *collections.PreparedInsertBatch) ([][]byte, collections.PreparedInsertSealReceipt, error) {
+			prepared.Abandon()
+			return nil, collections.PreparedInsertSealReceipt{}, errors.Join(collections.ErrPreparedInsertResourceLimit, collections.ErrCommitAmbiguous)
+		}
+
+		_, err := runTreeDBBenchmark(runCfg)
+		if !errors.Is(err, collections.ErrCommitAmbiguous) {
+			t.Fatalf("load error=%v, want ErrCommitAmbiguous", err)
+		}
+		assertNoRowAfterRejectedEnginePrepare(t, runCfg)
+	})
 }
 
 func TestBuildDocumentFullPreparedChargesExactCloneCapacity(t *testing.T) {
