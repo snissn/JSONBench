@@ -37,6 +37,16 @@ const (
 	envColumnStoreRetainedPayloadEncoding = "TREEDB_COLUMN_STORE_RETAINED_PAYLOAD_ENCODING"
 )
 
+var commitPreparedInsertBatch = func(prepared *collections.PreparedInsertBatch) ([][]byte, collections.PreparedInsertSealReceipt, error) {
+	return prepared.CommitWithSealReceipt()
+}
+
+func shouldFallbackPreparedCommitError(err error) bool {
+	return err != nil &&
+		errors.Is(err, collections.ErrPreparedInsertResourceLimit) &&
+		!errors.Is(err, collections.ErrCommitAmbiguous)
+}
+
 type runConfig struct {
 	DataDir                    string
 	DBDir                      string
@@ -1689,7 +1699,7 @@ func loadData(collection *collections.Collection, backend *backenddb.DB, cfg run
 			var commitErr error
 			if prepared != nil {
 				var sealReceipt collections.PreparedInsertSealReceipt
-				_, sealReceipt, commitErr = prepared.CommitWithSealReceipt()
+				_, sealReceipt, commitErr = commitPreparedInsertBatch(prepared)
 				releasePrepared(prepared)
 				if commitErr == nil {
 					engineCommitted++
@@ -1702,8 +1712,20 @@ func loadData(collection *collections.Collection, backend *backenddb.DB, cfg run
 							pendingSeals = pendingSeals[1:]
 						}
 					}
+				} else if shouldFallbackPreparedCommitError(commitErr) {
+					setEngineFallbackReason(commitErr.Error())
+					engineFallbackBatches.Add(1)
+					commitErr = nil
+					prepared = nil
+					for _, pending := range pendingSeals {
+						if waitErr := pending.Wait(context.Background()); waitErr != nil && commitErr == nil {
+							commitErr = waitErr
+						}
+					}
+					pendingSeals = nil
 				}
-			} else {
+			}
+			if prepared == nil && commitErr == nil {
 				insertDocs := batch.docs
 				if format == collections.DocumentFormatTemplateV1 {
 					var encoded [][]byte
