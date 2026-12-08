@@ -104,4 +104,21 @@ func TestOpenBackendOptionsColumnStoreDefaultsValueLogToZSTD(t *testing.T) {
 	if rowOpts.ValueLog.BlockCodec != backenddb.ValueLogBlockLZ4 {
 		t.Fatalf("row default ValueLog.BlockCodec=%v want lz4", rowOpts.ValueLog.BlockCodec)
 	}
+
+	minlzOpts, err := openBackendOptions(runConfig{
+		DBDir:         t.TempDir(),
+		Profile:       "fast",
+		StorageLayout: storageLayoutColumnStoreFullPrepared,
+		DataRoot:      "fast",
+		Compression:   "minlz",
+	})
+	if err != nil {
+		t.Fatalf("openBackendOptions(minlz): %v", err)
+	}
+	if minlzOpts.ValueLog.Compression != backenddb.ValueLogCompressionBlock {
+		t.Fatalf("minlz ValueLog.Compression=%v want block", minlzOpts.ValueLog.Compression)
+	}
+	if minlzOpts.ValueLog.BlockCodec != backenddb.ValueLogBlockMinLZ {
+		t.Fatalf("minlz ValueLog.BlockCodec=%v want minlz", minlzOpts.ValueLog.BlockCodec)
+	}
 }

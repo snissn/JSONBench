@@ -362,7 +362,7 @@ func parseRunFlags(args []string) (runConfig, error) {
 	fs.BoolVar(&cfg.OrdinaryInsertBatch, "ordinary-insert-batch", cfg.OrdinaryInsertBatch, "Use ordinary Collection.InsertBatch instead of PreparedInsertBatch (default true with 256000-row batches; pass -ordinary-insert-batch=false to opt into PreparedInsertBatch with 16000-row default batches)")
 	fs.BoolVar(&cfg.SkipLoad, "skip-load", false, "Open existing -db-dir collection and run query-ready preparation + queries without reloading")
 	fs.StringVar(&cfg.RowCompression, "row-compression", "", "Row-store compression preset: default, outer-zstd, outer-dict-zstd, microblock-zstd, or microblock-dict-zstd")
-	fs.StringVar(&cfg.Compression, "compression", "default", "Force compression codec across value_vlog, typed columns, and semantic-stream retained blocks: default, zstd, lz4, snappy, none")
+	fs.StringVar(&cfg.Compression, "compression", "default", "Force compression codec across value_vlog, typed columns, and semantic-stream retained blocks: default, zstd, minlz, lz4, snappy, none")
 	fs.Uint64Var(&cfg.RowDictID, "row-dict-id", 0, "Optional dictionary ID hint for dictionary-compressed row-store presets (0=auto)")
 	fs.BoolVar(&cfg.RowMicroblocks, "row-microblocks", cfg.RowMicroblocks, "Configure packed grouped value-log row micro-blocks with pointer-only B+Tree leaves (maps to -row-compression microblock-zstd when -row-compression is default)")
 	fs.IntVar(&cfg.RowMicroblockBytes, "row-microblock-bytes", cfg.RowMicroblockBytes, "Target compressed byte size per packed row micro-block when row micro-blocks are enabled")
@@ -428,9 +428,9 @@ func parseRunFlags(args []string) (runConfig, error) {
 		cfg.Compression = "default"
 	}
 	switch cfg.Compression {
-	case "default", "zstd", "lz4", "snappy", "none":
+	case "default", "zstd", "minlz", "lz4", "snappy", "none":
 	default:
-		return cfg, fmt.Errorf("unsupported -compression %q (want default, zstd, lz4, snappy, or none)", cfg.Compression)
+		return cfg, fmt.Errorf("unsupported -compression %q (want default, zstd, minlz, lz4, snappy, or none)", cfg.Compression)
 	}
 	cfg.Projection = strings.ToLower(strings.TrimSpace(cfg.Projection))
 	cfg.Profile = strings.ToLower(strings.TrimSpace(cfg.Profile))
@@ -1070,6 +1070,9 @@ func openBackendOptions(cfg runConfig) (treedb.Options, error) {
 		opts.ValueLog.Compression = treedb.ValueLogCompressionBlock
 		opts.ValueLog.BlockCodec = treedb.ValueLogBlockZSTD
 		opts.ValueLog.AllowOuterLeafZSTD = true
+	case "minlz":
+		opts.ValueLog.Compression = treedb.ValueLogCompressionBlock
+		opts.ValueLog.BlockCodec = treedb.ValueLogBlockMinLZ
 	case "lz4":
 		opts.ValueLog.Compression = treedb.ValueLogCompressionBlock
 		opts.ValueLog.BlockCodec = treedb.ValueLogBlockLZ4
@@ -1127,6 +1130,9 @@ func createCollection(manager *collections.CollectionManager, cfg runConfig) (*c
 		switch cfg.Compression {
 		case "zstd":
 			columnStore.TypedColumnSectionCompression = collections.ColumnStoreTypedColumnCompressionZSTD
+		case "minlz":
+			columnStore.TypedColumnCompression = collections.TypedColumnCompressionMinLZ
+			columnStore.TypedColumnSectionCompression = collections.TypedColumnCompressionMinLZ
 		case "lz4":
 			columnStore.TypedColumnCompression = collections.ColumnStoreTypedColumnCompressionLZ4
 			columnStore.TypedColumnSectionCompression = collections.ColumnStoreTypedColumnCompressionLZ4
