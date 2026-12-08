@@ -199,6 +199,7 @@ func TestWaveARowWithColumnSidecarsFormatsCompactAndPointReads(t *testing.T) {
 				"-projection", "full",
 				"-queries", "all",
 				"-batch-size", "16",
+				"-ordinary-insert-batch=false",
 				"-engine-prepare-depth", "1",
 				"-point-read-samples", "10",
 				"-tries", "1",

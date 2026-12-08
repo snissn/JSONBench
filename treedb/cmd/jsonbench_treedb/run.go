@@ -31,8 +31,10 @@ import (
 )
 
 const (
-	defaultCollectionName = "bluesky"
-	defaultBatchSize      = 16000
+	defaultCollectionName    = "bluesky"
+	defaultBatchSize         = 256000
+	defaultPreparedBatchSize = 16000
+	defaultCompactBatchSize  = 16000
 
 	envColumnStoreRetainedPayloadEncoding = "TREEDB_COLUMN_STORE_RETAINED_PAYLOAD_ENCODING"
 )
@@ -66,12 +68,12 @@ type runConfig struct {
 	LoadPipelineDepth          int
 	LoadReaders                int
 	LoadWorkers                int
-	EnginePrepareDepth       int
-	EnginePrepareMaxBytes    int64
-	OrdinaryInsertBatch      bool
-	SkipLoad                 bool
-	RowCompression           string
-	Compression              string
+	EnginePrepareDepth         int
+	EnginePrepareMaxBytes      int64
+	OrdinaryInsertBatch        bool
+	SkipLoad                   bool
+	RowCompression             string
+	Compression                string
 	RowDictID                  uint64
 	RowMicroblocks             bool
 	RowMicroblockBytes         int
@@ -84,11 +86,11 @@ type runConfig struct {
 	DataRoot                   string
 	Collection                 string
 	Checkpoint                 bool
-	CompactAfterLoad         bool
-	CompactBatchSize         int
-	TargetMergedPartRows     int
-	LoadMergeIntervalBatches int
-	ValidateReconstruction   bool
+	CompactAfterLoad           bool
+	CompactBatchSize           int
+	TargetMergedPartRows       int
+	LoadMergeIntervalBatches   int
+	ValidateReconstruction     bool
 	AllowErrors                bool
 	Tries                      int
 	Progress                   bool
@@ -149,57 +151,57 @@ type runResult struct {
 }
 
 type loadResult struct {
-	Rows                               int                `json:"rows"`
-	InputRows                          int                `json:"input_rows,omitempty"`
-	SkippedInvalidJSONRows             int                `json:"skipped_invalid_json_rows,omitempty"`
-	Files                              []string           `json:"files"`
-	Batches                            int                `json:"batches"`
-	GenerationSec                      float64            `json:"generation_seconds"`
-	InsertSec                          float64            `json:"insert_seconds"`
-	PipelineDepth                      int                `json:"pipeline_depth"`
-	LoadWorkers                        int                `json:"load_workers,omitempty"`
-	EnginePrepareDepth                 int                `json:"engine_prepare_depth"`
-	EnginePreparePath                  string             `json:"engine_prepare_path"`
-	EngineFallbackReason               string             `json:"engine_fallback_reason,omitempty"`
-	EngineFallbackBatches              int                `json:"engine_fallback_batches"`
-	EnginePreparedBatches              int                `json:"engine_prepared_batches"`
-	EngineCommittedBatches             int                `json:"engine_committed_batches"`
-	EngineAbandonedBatches             int                `json:"engine_abandoned_batches"`
-	EnginePrepareSec                   float64            `json:"engine_prepare_seconds"`
-	EngineCommitSec                    float64            `json:"engine_commit_seconds"`
-	EngineOverlapSec                   float64            `json:"engine_prepare_commit_overlap_seconds"`
-	EnginePeakOwnedBytes               int64              `json:"engine_peak_owned_bytes"`
-	EnginePeakReservedBytes            int64              `json:"engine_peak_reserved_bytes"`
-	EngineIdleScratchReserveBytes      int64              `json:"engine_idle_scratch_reserve_bytes"`
-	EngineMaxTokenReservedBytes        int64              `json:"engine_max_token_reserved_bytes"`
-	EngineBudgetRetryBatches           int                `json:"engine_budget_retry_batches"`
-	EngineFirstBudgetRetryReason       string             `json:"engine_first_budget_retry_reason,omitempty"`
-	EnginePeakOwnedBatches             int                `json:"engine_peak_owned_batches"`
-	ProducerElapsedSec                 float64            `json:"producer_elapsed_seconds"`
-	ProducerWorkSec                    float64            `json:"producer_work_seconds"`
-	ProducerWaitSec                    float64            `json:"producer_wait_seconds"`
-	ProducerCreditWaitSec              float64            `json:"producer_credit_wait_seconds"`
-	ProducerSourceCreditWaitSec        float64            `json:"producer_source_credit_wait_seconds"`
-	ProducerPrepareCreditWaitSec       float64            `json:"producer_prepare_credit_wait_seconds"`
-	ProducerRetryWaitSec               float64            `json:"producer_retry_wait_seconds"`
-	ProducerHandoffWaitSec             float64            `json:"producer_handoff_wait_seconds"`
-	ConsumerWaitSec                    float64            `json:"consumer_wait_seconds"`
-	OverlapSec                         float64            `json:"overlap_seconds"`
-	InputOverlapSec                    float64            `json:"input_overlap_seconds"`
-	MaxQueuedBatches                   int                `json:"max_queued_batches"`
-	MaxBatchBytes                      int64              `json:"max_batch_bytes"`
-	MaxInFlightBytesBound              int64              `json:"max_in_flight_bytes_bound"`
-	AllocatedBytes                     uint64             `json:"allocated_bytes"`
-	Allocations                        uint64             `json:"allocations"`
-	AllocatedBytesPerRow               float64            `json:"allocated_bytes_per_row"`
-	AllocationsPerRow                  float64            `json:"allocations_per_row"`
-	AggregateMetadataPrepareSec        float64            `json:"aggregate_metadata_prepare_seconds,omitempty"`
-	AggregateMetadataAppendShareSec    float64            `json:"aggregate_metadata_append_share_seconds,omitempty"`
-	AggregateMetadataInsertCostSec     float64            `json:"aggregate_metadata_insert_cost_seconds,omitempty"`
-	AggregateMetadataInsertCostBasis   string             `json:"aggregate_metadata_insert_cost_basis,omitempty"`
-	AggregateMetadataBytes             int64              `json:"aggregate_metadata_bytes,omitempty"`
-	AggregateMetadataSharedAppendBytes int64              `json:"aggregate_metadata_shared_append_bytes,omitempty"`
-	InsertStats                        *insertStatsResult `json:"insert_stats,omitempty"`
+	Rows                               int                          `json:"rows"`
+	InputRows                          int                          `json:"input_rows,omitempty"`
+	SkippedInvalidJSONRows             int                          `json:"skipped_invalid_json_rows,omitempty"`
+	Files                              []string                     `json:"files"`
+	Batches                            int                          `json:"batches"`
+	GenerationSec                      float64                      `json:"generation_seconds"`
+	InsertSec                          float64                      `json:"insert_seconds"`
+	PipelineDepth                      int                          `json:"pipeline_depth"`
+	LoadWorkers                        int                          `json:"load_workers,omitempty"`
+	EnginePrepareDepth                 int                          `json:"engine_prepare_depth"`
+	EnginePreparePath                  string                       `json:"engine_prepare_path"`
+	EngineFallbackReason               string                       `json:"engine_fallback_reason,omitempty"`
+	EngineFallbackBatches              int                          `json:"engine_fallback_batches"`
+	EnginePreparedBatches              int                          `json:"engine_prepared_batches"`
+	EngineCommittedBatches             int                          `json:"engine_committed_batches"`
+	EngineAbandonedBatches             int                          `json:"engine_abandoned_batches"`
+	EnginePrepareSec                   float64                      `json:"engine_prepare_seconds"`
+	EngineCommitSec                    float64                      `json:"engine_commit_seconds"`
+	EngineOverlapSec                   float64                      `json:"engine_prepare_commit_overlap_seconds"`
+	EnginePeakOwnedBytes               int64                        `json:"engine_peak_owned_bytes"`
+	EnginePeakReservedBytes            int64                        `json:"engine_peak_reserved_bytes"`
+	EngineIdleScratchReserveBytes      int64                        `json:"engine_idle_scratch_reserve_bytes"`
+	EngineMaxTokenReservedBytes        int64                        `json:"engine_max_token_reserved_bytes"`
+	EngineBudgetRetryBatches           int                          `json:"engine_budget_retry_batches"`
+	EngineFirstBudgetRetryReason       string                       `json:"engine_first_budget_retry_reason,omitempty"`
+	EnginePeakOwnedBatches             int                          `json:"engine_peak_owned_batches"`
+	ProducerElapsedSec                 float64                      `json:"producer_elapsed_seconds"`
+	ProducerWorkSec                    float64                      `json:"producer_work_seconds"`
+	ProducerWaitSec                    float64                      `json:"producer_wait_seconds"`
+	ProducerCreditWaitSec              float64                      `json:"producer_credit_wait_seconds"`
+	ProducerSourceCreditWaitSec        float64                      `json:"producer_source_credit_wait_seconds"`
+	ProducerPrepareCreditWaitSec       float64                      `json:"producer_prepare_credit_wait_seconds"`
+	ProducerRetryWaitSec               float64                      `json:"producer_retry_wait_seconds"`
+	ProducerHandoffWaitSec             float64                      `json:"producer_handoff_wait_seconds"`
+	ConsumerWaitSec                    float64                      `json:"consumer_wait_seconds"`
+	OverlapSec                         float64                      `json:"overlap_seconds"`
+	InputOverlapSec                    float64                      `json:"input_overlap_seconds"`
+	MaxQueuedBatches                   int                          `json:"max_queued_batches"`
+	MaxBatchBytes                      int64                        `json:"max_batch_bytes"`
+	MaxInFlightBytesBound              int64                        `json:"max_in_flight_bytes_bound"`
+	AllocatedBytes                     uint64                       `json:"allocated_bytes"`
+	Allocations                        uint64                       `json:"allocations"`
+	AllocatedBytesPerRow               float64                      `json:"allocated_bytes_per_row"`
+	AllocationsPerRow                  float64                      `json:"allocations_per_row"`
+	AggregateMetadataPrepareSec        float64                      `json:"aggregate_metadata_prepare_seconds,omitempty"`
+	AggregateMetadataAppendShareSec    float64                      `json:"aggregate_metadata_append_share_seconds,omitempty"`
+	AggregateMetadataInsertCostSec     float64                      `json:"aggregate_metadata_insert_cost_seconds,omitempty"`
+	AggregateMetadataInsertCostBasis   string                       `json:"aggregate_metadata_insert_cost_basis,omitempty"`
+	AggregateMetadataBytes             int64                        `json:"aggregate_metadata_bytes,omitempty"`
+	AggregateMetadataSharedAppendBytes int64                        `json:"aggregate_metadata_shared_append_bytes,omitempty"`
+	InsertStats                        *insertStatsResult           `json:"insert_stats,omitempty"`
 	FlushSec                           float64                      `json:"flush_seconds"`
 	CheckpointSec                      float64                      `json:"checkpoint_seconds,omitempty"`
 	LoadMergeCount                     int                          `json:"load_merge_count,omitempty"`
@@ -309,28 +311,29 @@ type queryRow map[string]any
 
 func parseRunFlags(args []string) (runConfig, error) {
 	cfg := runConfig{
-		DataDir:               "~/data/bluesky",
-		Scale:                 "subset",
-		Format:                "json",
-		StorageLayout:         storageLayoutRow,
-		QueryMode:             queryModeOneShotEndToEnd,
-		MetadataMode:          metadataModeAutoAggregateMetadata,
-		Projection:            "full",
-		BatchSize:             defaultBatchSize,
-		LoadPipelineDepth:     1,
-		LoadReaders:           1,
-		LoadWorkers:           0,
-		EnginePrepareDepth:    1,
-		EnginePrepareMaxBytes: 9 << 29,
-		RowMicroblockBytes:    32768,
-		Profile:               "fast",
-		DataRoot:              "fast",
-		Collection:            defaultCollectionName,
+		DataDir:                  "~/data/bluesky",
+		Scale:                    "subset",
+		Format:                   "json",
+		StorageLayout:            storageLayoutRow,
+		QueryMode:                queryModeOneShotEndToEnd,
+		MetadataMode:             metadataModeAutoAggregateMetadata,
+		Projection:               "full",
+		BatchSize:                defaultBatchSize,
+		LoadPipelineDepth:        1,
+		LoadReaders:              1,
+		LoadWorkers:              0,
+		EnginePrepareDepth:       1,
+		EnginePrepareMaxBytes:    9 << 29,
+		OrdinaryInsertBatch:      true,
+		RowMicroblockBytes:       32768,
+		Profile:                  "fast",
+		DataRoot:                 "fast",
+		Collection:               defaultCollectionName,
 		Checkpoint:               true,
-		CompactBatchSize:         defaultBatchSize,
+		CompactBatchSize:         defaultCompactBatchSize,
 		LoadMergeIntervalBatches: -1,
 		Tries:                    1,
-		Queries:               append([]string(nil), jsonBenchQueryNames...),
+		Queries:                  append([]string(nil), jsonBenchQueryNames...),
 	}
 	var queryList string
 	var deprecatedAllowShortData bool
@@ -356,7 +359,7 @@ func parseRunFlags(args []string) (runConfig, error) {
 	fs.IntVar(&cfg.LoadWorkers, "load-workers", cfg.LoadWorkers, "Parallel input file decompression/parse workers (0=auto min(GOMAXPROCS,len(files)), 1=serial)")
 	fs.IntVar(&cfg.EnginePrepareDepth, "engine-prepare-depth", cfg.EnginePrepareDepth, "Engine batches prepared ahead of ordered commit (0 or 1)")
 	fs.Int64Var(&cfg.EnginePrepareMaxBytes, "engine-prepare-max-bytes", cfg.EnginePrepareMaxBytes, "Total in-flight source, prepared batch, and ordered-commit reservation bytes")
-	fs.BoolVar(&cfg.OrdinaryInsertBatch, "ordinary-insert-batch", false, "Use ordinary Collection.InsertBatch instead of PreparedInsertBatch (allows >16384 batch sizes and >64 MiB index bases for 100M+ scale)")
+	fs.BoolVar(&cfg.OrdinaryInsertBatch, "ordinary-insert-batch", cfg.OrdinaryInsertBatch, "Use ordinary Collection.InsertBatch instead of PreparedInsertBatch (default true with 256000-row batches; pass -ordinary-insert-batch=false to opt into PreparedInsertBatch with 16000-row default batches)")
 	fs.BoolVar(&cfg.SkipLoad, "skip-load", false, "Open existing -db-dir collection and run query-ready preparation + queries without reloading")
 	fs.StringVar(&cfg.RowCompression, "row-compression", "", "Row-store compression preset: default, outer-zstd, outer-dict-zstd, microblock-zstd, or microblock-dict-zstd")
 	fs.StringVar(&cfg.Compression, "compression", "default", "Force compression codec across value_vlog, typed columns, and semantic-stream retained blocks: default, zstd, lz4, snappy, none")
@@ -383,6 +386,15 @@ func parseRunFlags(args []string) (runConfig, error) {
 	fs.BoolVar(&deprecatedAllowShortData, "allow-short-data", false, "removed; partial input is not accepted")
 	if err := fs.Parse(args); err != nil {
 		return cfg, err
+	}
+	batchSizeExplicit := false
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "batch-size" {
+			batchSizeExplicit = true
+		}
+	})
+	if !cfg.OrdinaryInsertBatch && !batchSizeExplicit {
+		cfg.BatchSize = defaultPreparedBatchSize
 	}
 	if deprecatedAllowShortData {
 		return cfg, errors.New("-allow-short-data has been removed; point -data-dir at enough data or lower -rows")
