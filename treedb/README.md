@@ -89,12 +89,14 @@ column scans even when aggregate metadata is available, pass
 
 The run fails if fewer rows are available than requested.
 
-TreeDB loads use two bounded stages. `-load-pipeline-depth 1` keeps one raw
-input batch ahead. For eligible no-index full-retained JSON collections,
-`-engine-prepare-depth 1` (default) also prepares retained blocks and declared
-rows for batch N+1 while the single committer publishes N. The same-refactor
-engine control is `-load-pipeline-depth 1 -engine-prepare-depth 0`; the historical
-serial-input control is `-load-pipeline-depth 0 -engine-prepare-depth 0`.
+TreeDB loads default to `-ordinary-insert-batch=true` with `-batch-size 256000`
+(ordinary `Collection.InsertBatch`) and `-load-pipeline-depth 1` to keep one raw
+input batch ahead. To opt into the `PreparedInsertBatch` path for eligible
+no-index full-retained JSON collections, pass `-ordinary-insert-batch=false`
+(which defaults `-batch-size` to `16000` unless overridden): `-engine-prepare-depth 1`
+prepares retained blocks and declared rows for batch N+1 while the single committer
+publishes N. The same-refactor engine control is `-ordinary-insert-batch=false -load-pipeline-depth 1 -engine-prepare-depth 0`; the historical
+serial-input control is `-ordinary-insert-batch=false -load-pipeline-depth 0 -engine-prepare-depth 0`.
 `-engine-prepare-max-bytes` defaults to 4.5 GiB for the shared producer and
 committer reservation ledger: room for two observed near-2 GiB engine-token
 reservations, plus source and idle scratch and a successor source slot. A larger

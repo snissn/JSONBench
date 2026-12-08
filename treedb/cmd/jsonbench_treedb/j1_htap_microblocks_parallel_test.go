@@ -87,6 +87,7 @@ func TestJ1HybridRowColumnPreparedParityAndPointReadAndRowScan(t *testing.T) {
 				"-projection", "full",
 				"-queries", "all",
 				"-batch-size", "16",
+				"-ordinary-insert-batch=false",
 				"-engine-prepare-depth", "1",
 				"-point-read-samples", "20",
 				"-tries", "1",
@@ -230,6 +231,7 @@ func TestJ1RowPreparedMicroblocksParallelLoadAndPointReads(t *testing.T) {
 				"-projection", "full",
 				"-queries", "all",
 				"-batch-size", "16",
+				"-ordinary-insert-batch=false",
 				"-engine-prepare-depth", "1",
 				"-load-workers", "2",
 				"-row-microblocks",
@@ -392,6 +394,7 @@ func TestJ1ParallelReaderBudgetRespectedUnderTightEnginePrepareMaxBytes(t *testi
 		"-queries", "q1",
 		"-batch-size", "16",
 		"-load-workers", "4",
+		"-ordinary-insert-batch=false",
 		"-engine-prepare-depth", "1",
 		"-engine-prepare-max-bytes", itoa(int(tightBudget)),
 		"-tries", "1",
@@ -430,6 +433,7 @@ func TestJ1ParallelReaderBudgetRespectedUnderTightEnginePrepareMaxBytes(t *testi
 		"-queries", "q1",
 		"-batch-size", "16",
 		"-load-workers", "4",
+		"-ordinary-insert-batch=false",
 		"-engine-prepare-depth", "1",
 		"-tries", "1",
 	})
@@ -485,6 +489,7 @@ func TestJ1PreparedBatchFlushesAtSourceByteCeiling(t *testing.T) {
 		"-projection", "full",
 		"-queries", "q1",
 		"-batch-size", "16000",
+		"-ordinary-insert-batch=false",
 		"-engine-prepare-depth", "1",
 		"-tries", "1",
 	})
@@ -544,6 +549,7 @@ func TestRowLayoutOutsidePreparedLimitsFallsBackToInsertBatch(t *testing.T) {
 				"-projection", "full",
 				"-queries", "all",
 				"-batch-size", "32768",
+				"-ordinary-insert-batch=false",
 				"-engine-prepare-depth", "1",
 				"-tries", "1",
 			})
@@ -580,6 +586,7 @@ func TestRowLayoutOutsidePreparedLimitsFallsBackToInsertBatch(t *testing.T) {
 				"-projection", "full",
 				"-queries", "all",
 				"-load-pipeline-depth", "2",
+				"-ordinary-insert-batch=false",
 				"-engine-prepare-depth", "1",
 				"-tries", "1",
 			})
@@ -660,6 +667,7 @@ func TestRowLayoutOutsidePreparedLimitsFallsBackToInsertBatch(t *testing.T) {
 				"-projection", "full",
 				"-queries", "all",
 				"-batch-size", "16",
+				"-ordinary-insert-batch=false",
 				"-engine-prepare-depth", "1",
 				"-point-read-samples", itoa(len(largeLines)),
 				"-tries", "1",

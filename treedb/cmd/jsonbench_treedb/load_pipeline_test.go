@@ -236,14 +236,94 @@ func TestParseRunFlagsRejectsNegativeLoadPipelineDepth(t *testing.T) {
 	}
 }
 
+func TestParseRunFlagsOrdinaryInsertBatchDefaultAndPreparedOptIn(t *testing.T) {
+	cfg, err := parseRunFlags(nil)
+	if err != nil {
+		t.Fatalf("parseRunFlags(nil): %v", err)
+	}
+	if !cfg.OrdinaryInsertBatch {
+		t.Fatalf("default OrdinaryInsertBatch=%v want true", cfg.OrdinaryInsertBatch)
+	}
+	if cfg.BatchSize != 256000 {
+		t.Fatalf("default BatchSize=%d want 256000", cfg.BatchSize)
+	}
+
+	prepCfg, err := parseRunFlags([]string{"-storage-layout", "column-store-full-prepared", "-ordinary-insert-batch=false"})
+	if err != nil {
+		t.Fatalf("parseRunFlags prepared opt-in: %v", err)
+	}
+	if prepCfg.OrdinaryInsertBatch {
+		t.Fatalf("opt-in OrdinaryInsertBatch=%v want false", prepCfg.OrdinaryInsertBatch)
+	}
+	if prepCfg.BatchSize != defaultPreparedBatchSize {
+		t.Fatalf("opt-in BatchSize=%d want %d", prepCfg.BatchSize, defaultPreparedBatchSize)
+	}
+
+	dataDir := filepath.Join("..", "..", "testdata", "bluesky")
+	ordinaryRunCfg, err := parseRunFlags([]string{
+		"-data-dir", dataDir,
+		"-db-dir", t.TempDir(),
+		"-reset",
+		"-scale", "subset",
+		"-rows", "6",
+		"-max-files", "1",
+		"-format", "json",
+		"-storage-layout", "column-store-full-prepared",
+		"-projection", "full",
+		"-queries", "q1",
+		"-tries", "1",
+	})
+	if err != nil {
+		t.Fatalf("parseRunFlags ordinary default run: %v", err)
+	}
+	if !ordinaryRunCfg.OrdinaryInsertBatch || ordinaryRunCfg.BatchSize != 256000 {
+		t.Fatalf("ordinaryRunCfg=(ordinary=%v, batch=%d) want (true, 256000)", ordinaryRunCfg.OrdinaryInsertBatch, ordinaryRunCfg.BatchSize)
+	}
+	ordinaryRes, err := runTreeDBBenchmark(ordinaryRunCfg)
+	if err != nil {
+		t.Fatalf("runTreeDBBenchmark ordinary default: %v", err)
+	}
+	if ordinaryRes.Load.EnginePreparePath != "ordinary" || ordinaryRes.Load.EnginePreparedBatches != 0 {
+		t.Fatalf("ordinary default load=%+v want ordinary path with 0 prepared batches", ordinaryRes.Load)
+	}
+
+	preparedRunCfg, err := parseRunFlags([]string{
+		"-data-dir", dataDir,
+		"-db-dir", t.TempDir(),
+		"-reset",
+		"-scale", "subset",
+		"-rows", "6",
+		"-max-files", "1",
+		"-format", "json",
+		"-storage-layout", "column-store-full-prepared",
+		"-projection", "full",
+		"-queries", "q1",
+		"-ordinary-insert-batch=false",
+		"-tries", "1",
+	})
+	if err != nil {
+		t.Fatalf("parseRunFlags prepared opt-in run: %v", err)
+	}
+	if preparedRunCfg.OrdinaryInsertBatch || preparedRunCfg.BatchSize != defaultPreparedBatchSize {
+		t.Fatalf("preparedRunCfg=(ordinary=%v, batch=%d) want (false, %d)", preparedRunCfg.OrdinaryInsertBatch, preparedRunCfg.BatchSize, defaultPreparedBatchSize)
+	}
+	preparedRes, err := runTreeDBBenchmark(preparedRunCfg)
+	if err != nil {
+		t.Fatalf("runTreeDBBenchmark prepared opt-in: %v", err)
+	}
+	if preparedRes.Load.EnginePreparePath != "prepared" || preparedRes.Load.EnginePreparedBatches == 0 || preparedRes.Load.EngineCommittedBatches == 0 {
+		t.Fatalf("prepared opt-in load=%+v want prepared path", preparedRes.Load)
+	}
+}
+
 func TestParseRunFlagsRejectsOversizedEnginePreparedBatch(t *testing.T) {
-	if _, err := parseRunFlags([]string{"-scale", "1m", "-storage-layout", "column-store-full-prepared", "-engine-prepare-depth", "1", "-batch-size", "16385"}); err == nil {
+	if _, err := parseRunFlags([]string{"-scale", "1m", "-storage-layout", "column-store-full-prepared", "-ordinary-insert-batch=false", "-engine-prepare-depth", "1", "-batch-size", "16385"}); err == nil {
 		t.Fatal("oversized engine prepared batch accepted")
 	}
 }
 
 func TestParseRunFlagsRejectsDeepTargetInputQueue(t *testing.T) {
-	if _, err := parseRunFlags([]string{"-scale", "1m", "-storage-layout", "column-store-full-prepared", "-engine-prepare-depth", "0", "-load-pipeline-depth", "2"}); err == nil {
+	if _, err := parseRunFlags([]string{"-scale", "1m", "-storage-layout", "column-store-full-prepared", "-ordinary-insert-batch=false", "-engine-prepare-depth", "0", "-load-pipeline-depth", "2"}); err == nil {
 		t.Fatal("deep target input queue accepted")
 	}
 }
@@ -270,6 +350,7 @@ func TestDirectEnginePreparedDepthFailsBeforeLoad(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cfg := malformedJSONBenchRunConfig(t, writeMalformedJSONBenchFixture(t))
+			cfg.BatchSize = defaultPreparedBatchSize
 			cfg.EnginePrepareMaxBytes = 512 << 20
 			cfg.EnginePrepareDepth = tc.depth
 			cfg.LoadPipelineDepth = tc.inputDepth
