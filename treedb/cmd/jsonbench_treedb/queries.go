@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -34,7 +35,7 @@ func runQueries(collection *collections.Collection, cfg runConfig, rows int, que
 	for _, name := range cfg.Queries {
 		var prepared *preparedColumnQuery
 		var outsidePrepareSetupNanos int64
-		if cfg.QueryMode == queryModeHotPreparedRun {
+		if cfg.QueryMode == queryModeHotPreparedRun && cfg.QueryEngine != "sql" {
 			prepareStart := time.Now()
 			var err error
 			prepared, err = prepareColumnQueryIfNeeded(collection, cfg, name, queryReadyFiles)
@@ -192,6 +193,16 @@ func runTimedQueryAttempt(collection *collections.Collection, cfg runConfig, nam
 }
 
 func runQueryOnce(collection *collections.Collection, cfg runConfig, name string, rows int, queryReadyFiles *collections.QueryReadyColumnGenerationFiles) (queryComputation, error) {
+	if cfg.QueryEngine == "sql" {
+		if cfg.getSQLDB == nil {
+			return queryComputation{}, fmt.Errorf("sql query engine requested without initialized sqlDB")
+		}
+		sqlDB := cfg.getSQLDB()
+		if sqlDB == nil {
+			return queryComputation{}, fmt.Errorf("sql query engine requested without initialized sqlDB")
+		}
+		return runSQLQueryOnce(context.Background(), sqlDB, cfg.Collection, name, rows)
+	}
 	if isColumnStoreLayout(cfg.StorageLayout) {
 		switch name {
 		case "q1":
