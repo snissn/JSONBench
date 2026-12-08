@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	stdsql "database/sql"
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
@@ -60,6 +61,9 @@ type runConfig struct {
 	Format                     string
 	StorageLayout              string
 	QueryMode                  string
+	QueryEngine                string
+	PGWireCopy                 bool
+	getSQLDB                   func() *stdsql.DB
 	MetadataMode               string
 	RetainedPayloadEncoding    string
 	Projection                 string
@@ -349,6 +353,8 @@ func parseRunFlags(args []string) (runConfig, error) {
 	fs.StringVar(&cfg.Format, "format", cfg.Format, "TreeDB collection format: json or template-v1")
 	fs.StringVar(&cfg.StorageLayout, "storage-layout", cfg.StorageLayout, "TreeDB storage layout: row, row-with-column-sidecars, column-shredded (legacy: column-store, column-store-prepared, column-store-prepared-metadata, column-store-full, column-store-full-prepared, hybrid-row-column-prepared)")
 	fs.StringVar(&cfg.QueryMode, "query-mode", cfg.QueryMode, "Query timing mode: one_shot_end_to_end, first_touch_after_open, cold_per_query (requires -tries 1), session_rounds, or hot_prepared_run")
+	fs.StringVar(&cfg.QueryEngine, "query-engine", "physical", "Query execution engine: physical (default Go physical API) or sql (TreeDB/sql -> column_sidecar)")
+	fs.BoolVar(&cfg.PGWireCopy, "pgwire-copy", false, "Load NDJSON files through loopback pgwire COPY ... FROM STDIN (FORMAT json, BATCH_SIZE N)")
 	fs.StringVar(&cfg.MetadataMode, "metadata-mode", cfg.MetadataMode, "Column-store metadata mode: auto_aggregate_metadata or no_aggregate_metadata")
 	fs.StringVar(&cfg.RetainedPayloadEncoding, "column-store-retained-payload-encoding", os.Getenv(envColumnStoreRetainedPayloadEncoding), "Retained-payload encoding override for full-data column-store non-column retained payloads (default/template-v1,json,semantic-stream-v1). Can also be set with "+envColumnStoreRetainedPayloadEncoding)
 	fs.StringVar(&cfg.Projection, "projection", cfg.Projection, "Projection: full, minimal, q1, q2, q3, q4, q4a, q4b, q5, qexpr")
@@ -431,6 +437,15 @@ func parseRunFlags(args []string) (runConfig, error) {
 	case "default", "zstd", "minlz", "lz4", "snappy", "none":
 	default:
 		return cfg, fmt.Errorf("unsupported -compression %q (want default, zstd, minlz, lz4, snappy, or none)", cfg.Compression)
+	}
+	cfg.QueryEngine = strings.ToLower(strings.TrimSpace(cfg.QueryEngine))
+	if cfg.QueryEngine == "" {
+		cfg.QueryEngine = "physical"
+	}
+	switch cfg.QueryEngine {
+	case "physical", "sql":
+	default:
+		return cfg, fmt.Errorf("unsupported -query-engine %q (want physical or sql)", cfg.QueryEngine)
 	}
 	cfg.Projection = strings.ToLower(strings.TrimSpace(cfg.Projection))
 	cfg.Profile = strings.ToLower(strings.TrimSpace(cfg.Profile))
@@ -626,7 +641,33 @@ func runTreeDBBenchmarkWithOpener(cfg runConfig, open backendOpener) (runResult,
 		if err != nil {
 			return runResult{}, err
 		}
-		load, err = loadData(collection, backend, cfg, files)
+		if cfg.PGWireCopy {
+			copiedRows, copyDur, copyErr := runPGWireCopyJSONLoad(manager, cfg, files)
+			if copyErr != nil {
+				err = copyErr
+			} else {
+				if cfg.Checkpoint {
+					if cpErr := backend.Checkpoint(); cpErr != nil {
+						err = fmt.Errorf("checkpoint after pgwire COPY: %w", cpErr)
+					}
+				}
+				loadWall := seconds(copyDur)
+				rowsPerSec := 0.0
+				if loadWall > 0 {
+					rowsPerSec = float64(copiedRows) / loadWall
+				}
+				load = loadResult{
+					Rows:       int(copiedRows),
+					InputRows:  cfg.Rows,
+					Files:      files,
+					WallSec:    loadWall,
+					InsertSec:  loadWall,
+					RowsPerSec: rowsPerSec,
+				}
+			}
+		} else {
+			load, err = loadData(collection, backend, cfg, files)
+		}
 		if loadProf != nil {
 			pf, profErr := loadProf.Stop(cfg.LoadProfileDir, "load")
 			if pf.Phase != "" {
@@ -704,8 +745,22 @@ func runTreeDBBenchmarkWithOpener(cfg runConfig, open backendOpener) (runResult,
 		files := queryReadyPreparation.Files()
 		queryReadyPreparationStats, queryReadyFiles = &stats, &files
 	}
+	var activeSQLDB *stdsql.DB
+	if cfg.QueryEngine == "sql" {
+		activeSQLDB = openSQLBenchDB(manager)
+		cfg.getSQLDB = func() *stdsql.DB { return activeSQLDB }
+		defer func() {
+			if activeSQLDB != nil {
+				_ = activeSQLDB.Close()
+			}
+		}()
+	}
 	reopenForQuery := func() (*collections.Collection, time.Duration, error) {
 		reopenStart := time.Now()
+		if activeSQLDB != nil {
+			_ = activeSQLDB.Close()
+			activeSQLDB = nil
+		}
 		if cleanup != nil {
 			if err := cleanup(); err != nil {
 				return nil, 0, fmt.Errorf("close backend before cold query reopen: %w", err)
@@ -723,6 +778,9 @@ func runTreeDBBenchmarkWithOpener(cfg runConfig, open backendOpener) (runResult,
 			return nil, 0, fmt.Errorf("reopen collection for cold query: %w", colErr)
 		}
 		collection = reopenedCol
+		if cfg.QueryEngine == "sql" {
+			activeSQLDB = openSQLBenchDB(manager)
+		}
 		return collection, time.Since(reopenStart), nil
 	}
 	queryResults, err := runQueries(collection, cfg, load.Rows, queryReadyFiles, reopenForQuery)
