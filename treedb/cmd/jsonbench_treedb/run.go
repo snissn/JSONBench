@@ -787,7 +787,7 @@ func runTreeDBBenchmarkWithOpener(cfg runConfig, open backendOpener) (runResult,
 		queryReadyPreparationStats, queryReadyFiles = &stats, &files
 	}
 	openConfiguredSQLDB := func(mgr *collections.CollectionManager) (*stdsql.DB, error) {
-		sdb := openSQLBenchDB(mgr)
+		sdb := openSQLBenchDB(mgr, effectiveQueryReadyMaxInFlightBytes(cfg))
 		sdb.SetMaxOpenConns(1)
 		if cfg.MetadataMode == metadataModeNoAggregateMetadata {
 			if _, err := sdb.ExecContext(context.Background(), "SET treedb.aggregate_metadata = 'off'"); err != nil {
