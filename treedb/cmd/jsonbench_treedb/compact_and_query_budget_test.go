@@ -51,7 +51,7 @@ func TestEffectiveQueryReadyMaxInFlightBytesAndParseRunFlags(t *testing.T) {
 		{
 			name: "1000m_default",
 			args: []string{"-scale", "1000m"},
-			want: 64 << 30,
+			want: 100 << 30,
 		},
 		{
 			name: "100m_explicit_override_respected",

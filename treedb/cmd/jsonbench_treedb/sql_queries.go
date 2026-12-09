@@ -32,7 +32,7 @@ func jsonBenchSQLForQuery(collectionName, queryName string) (string, error) {
 		), nil
 	case "q2":
 		return fmt.Sprintf(
-			`SELECT data.commit.collection AS event, count() AS count, count(DISTINCT data.did) AS users FROM %s AS data WHERE data.kind = 'commit' AND data.commit.operation = 'create' AND data.commit.collection != '' GROUP BY event ORDER BY count DESC, event ASC`,
+			`SELECT data.commit.collection AS event, count() AS count, count(DISTINCT COALESCE(data.did, '')) AS users FROM %s AS data WHERE data.kind = 'commit' AND data.commit.operation = 'create' AND data.commit.collection != '' GROUP BY event ORDER BY count DESC, event ASC`,
 			tbl,
 		), nil
 	case "q3":
