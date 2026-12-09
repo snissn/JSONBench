@@ -759,7 +759,10 @@ func runTreeDBBenchmarkWithOpener(cfg runConfig, open backendOpener) (runResult,
 	var queryReadyFiles *collections.QueryReadyColumnGenerationFiles
 	var queryReadyPrepareSec float64
 	var prepareProfileFiles *phaseProfileFiles
-	if isFullPreparedColumnStoreLayout(cfg.StorageLayout) {
+	// In -query-engine sql mode, TreeDB/sql's Connector builds and caches its
+	// own QueryReadyColumnPreparedGeneration on first query; skip the duplicate
+	// standalone preparation here to avoid doubling preparation time and temp disk.
+	if isFullPreparedColumnStoreLayout(cfg.StorageLayout) && cfg.QueryEngine != "sql" {
 		prepProf, profErr := startPhaseProfile(cfg.PrepareProfileDir, "prepare")
 		if profErr != nil {
 			return runResult{}, profErr
@@ -810,9 +813,11 @@ func runTreeDBBenchmarkWithOpener(cfg runConfig, open backendOpener) (runResult,
 			}
 		}()
 		if cfg.QueryMode == queryModeHotPreparedRun && len(cfg.Queries) > 0 {
+			prepStart := time.Now()
 			if _, err := runSQLQueryOnce(context.Background(), activeSQLDB, cfg.Collection, cfg.Queries[0], load.Rows); err != nil {
 				return runResult{}, fmt.Errorf("warm sql query-ready cache: %w", err)
 			}
+			queryReadyPrepareSec = seconds(time.Since(prepStart))
 		}
 	}
 	reopenForQuery := func() (*collections.Collection, time.Duration, error) {
