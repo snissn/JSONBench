@@ -359,6 +359,9 @@ func columnStoreConfigForRun(cfg runConfig) (*collections.ColumnStoreConfig, err
 	if cfg.MetadataMode == metadataModeNoAggregateMetadata && isFullPreparedColumnStoreLayout(cfg.StorageLayout) {
 		colCfg.AggregateMetadata = nil
 	}
+	if cfg.OmitPrimaryKeyIndex {
+		colCfg.OmitPrimaryKeyIndex = true
+	}
 	return colCfg, nil
 }
 

@@ -96,6 +96,8 @@ type runConfig struct {
 	LoadMergeIntervalBatches   int
 	ValidateReconstruction     bool
 	AllowErrors                bool
+	OmitPrimaryKeyIndex        bool
+	UseIngestFiles             bool
 	Tries                      int
 	Progress                   bool
 }
@@ -387,6 +389,8 @@ func parseRunFlags(args []string) (runConfig, error) {
 	fs.IntVar(&cfg.LoadMergeIntervalBatches, "load-merge-interval-batches", cfg.LoadMergeIntervalBatches, "Periodic insert-only column-store merge interval during load in batches (-1=auto before manifest limit, 0=disabled)")
 	fs.BoolVar(&cfg.ValidateReconstruction, "validate-reconstruction", false, "Validate full-data column-store reconstruction by hashing source JSON against materialized stored JSON")
 	fs.BoolVar(&cfg.AllowErrors, "allow-errors", false, "Skip malformed JSON input rows; intended for apples-to-apples comparison with ClickHouse allow-errors loads")
+	fs.BoolVar(&cfg.OmitPrimaryKeyIndex, "omit-pk-index", false, "Omit primary key index for append-only analytical column_shredded collections")
+	fs.BoolVar(&cfg.UseIngestFiles, "use-ingest-files", false, "Load input files directly via parallel Collection.IngestFiles")
 	fs.IntVar(&cfg.Tries, "tries", cfg.Tries, "Query attempts per query")
 	fs.BoolVar(&cfg.Progress, "progress", false, "Print load progress to stderr")
 	fs.BoolVar(&deprecatedAllowShortData, "allow-short-data", false, "removed; partial input is not accepted")
@@ -665,6 +669,43 @@ func runTreeDBBenchmarkWithOpener(cfg runConfig, open backendOpener) (runResult,
 					RowsPerSec: rowsPerSec,
 				}
 			}
+		} else if cfg.UseIngestFiles {
+			onError := collections.IngestFilesOnErrorStop
+			if cfg.AllowErrors {
+				onError = collections.IngestFilesOnErrorIgnore
+			}
+			ingestStart := time.Now()
+			ingestRes, ingestErr := collection.IngestFiles(context.Background(), files, collections.IngestFilesOptions{
+				Format:    collections.IngestFilesFormatJSON,
+				OnError:   onError,
+				Workers:   cfg.LoadWorkers,
+				BatchSize: cfg.BatchSize,
+			})
+			if ingestErr != nil {
+				err = fmt.Errorf("Collection.IngestFiles: %w", ingestErr)
+			} else {
+				if cfg.Checkpoint {
+					if cpErr := backend.Checkpoint(); cpErr != nil {
+						err = fmt.Errorf("checkpoint after IngestFiles: %w", cpErr)
+					}
+				}
+				loadWall := seconds(time.Since(ingestStart))
+				rowsPerSec := 0.0
+				if loadWall > 0 {
+					rowsPerSec = float64(ingestRes.RowsInserted) / loadWall
+				}
+				load = loadResult{
+					Rows:                   int(ingestRes.RowsInserted),
+					InputRows:              int(ingestRes.RowsInserted + ingestRes.RowsSkipped),
+					SkippedInvalidJSONRows: int(ingestRes.RowsSkipped),
+					Files:                  files,
+					WallSec:                loadWall,
+					InsertSec:              seconds(ingestRes.WallDuration),
+					RowsPerSec:             rowsPerSec,
+					LoadWorkers:            cfg.LoadWorkers,
+					EnginePreparePath:      "ingest_files_prebuilt_column",
+				}
+			}
 		} else {
 			load, err = loadData(collection, backend, cfg, files)
 		}
@@ -745,15 +786,34 @@ func runTreeDBBenchmarkWithOpener(cfg runConfig, open backendOpener) (runResult,
 		files := queryReadyPreparation.Files()
 		queryReadyPreparationStats, queryReadyFiles = &stats, &files
 	}
+	openConfiguredSQLDB := func(mgr *collections.CollectionManager) (*stdsql.DB, error) {
+		sdb := openSQLBenchDB(mgr)
+		sdb.SetMaxOpenConns(1)
+		if cfg.MetadataMode == metadataModeNoAggregateMetadata {
+			if _, err := sdb.ExecContext(context.Background(), "SET treedb.aggregate_metadata = 'off'"); err != nil {
+				_ = sdb.Close()
+				return nil, fmt.Errorf("set sql aggregate_metadata=off: %w", err)
+			}
+		}
+		return sdb, nil
+	}
 	var activeSQLDB *stdsql.DB
 	if cfg.QueryEngine == "sql" {
-		activeSQLDB = openSQLBenchDB(manager)
+		activeSQLDB, err = openConfiguredSQLDB(manager)
+		if err != nil {
+			return runResult{}, err
+		}
 		cfg.getSQLDB = func() *stdsql.DB { return activeSQLDB }
 		defer func() {
 			if activeSQLDB != nil {
 				_ = activeSQLDB.Close()
 			}
 		}()
+		if cfg.QueryMode == queryModeHotPreparedRun && len(cfg.Queries) > 0 {
+			if _, err := runSQLQueryOnce(context.Background(), activeSQLDB, cfg.Collection, cfg.Queries[0], load.Rows); err != nil {
+				return runResult{}, fmt.Errorf("warm sql query-ready cache: %w", err)
+			}
+		}
 	}
 	reopenForQuery := func() (*collections.Collection, time.Duration, error) {
 		reopenStart := time.Now()
@@ -779,7 +839,11 @@ func runTreeDBBenchmarkWithOpener(cfg runConfig, open backendOpener) (runResult,
 		}
 		collection = reopenedCol
 		if cfg.QueryEngine == "sql" {
-			activeSQLDB = openSQLBenchDB(manager)
+			reopenedSQL, sqlErr := openConfiguredSQLDB(manager)
+			if sqlErr != nil {
+				return nil, 0, sqlErr
+			}
+			activeSQLDB = reopenedSQL
 		}
 		return collection, time.Since(reopenStart), nil
 	}
