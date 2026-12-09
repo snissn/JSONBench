@@ -352,10 +352,13 @@ func readPGMsg(r *bufio.Reader) (byte, []byte, error) {
 	return hdr[0], payload, nil
 }
 
-func openSQLBenchDB(manager *collections.CollectionManager) *stdsql.DB {
+func openSQLBenchDB(manager *collections.CollectionManager, maxMemBytes int64) *stdsql.DB {
+	if maxMemBytes < 8<<30 {
+		maxMemBytes = 8 << 30
+	}
 	return tdbsql.OpenDB(
 		manager,
-		tdbsql.WithMaxMemoryBytes(8<<30),
+		tdbsql.WithMaxMemoryBytes(maxMemBytes),
 		tdbsql.WithMaxScanDocs(1<<40),
 	)
 }
