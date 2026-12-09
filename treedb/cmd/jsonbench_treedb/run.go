@@ -373,7 +373,7 @@ func parseRunFlags(args []string) (runConfig, error) {
 	fs.BoolVar(&cfg.RowMicroblocks, "row-microblocks", cfg.RowMicroblocks, "Configure packed grouped value-log row micro-blocks with pointer-only B+Tree leaves (maps to -row-compression microblock-zstd when -row-compression is default)")
 	fs.IntVar(&cfg.RowMicroblockBytes, "row-microblock-bytes", cfg.RowMicroblockBytes, "Target compressed byte size per packed row micro-block when row micro-blocks are enabled")
 	fs.IntVar(&cfg.PointReadSamples, "point-read-samples", cfg.PointReadSamples, "Number of deterministic live document IDs to benchmark via Collection.Get after queries finish (0=disabled)")
-	fs.Int64Var(&cfg.QueryReadyMaxInFlightBytes, "query-ready-max-in-flight-bytes", cfg.QueryReadyMaxInFlightBytes, "Memory bound for PrepareQueryReadyColumnGeneration in bytes (0=auto: engine default below 50M rows, 8 GiB at 50M-500M rows, 64 GiB at >=500M rows)")
+	fs.Int64Var(&cfg.QueryReadyMaxInFlightBytes, "query-ready-max-in-flight-bytes", cfg.QueryReadyMaxInFlightBytes, "Memory bound for PrepareQueryReadyColumnGeneration in bytes (0=auto: engine default below 50M rows, 8 GiB at 50M-500M rows, 100 GiB at >=500M rows)")
 	fs.StringVar(&cfg.Profile, "profile", cfg.Profile, "TreeDB profile: fast, wal_on_fast, durable, bench")
 	fs.StringVar(&cfg.LoadProfileDir, "load-profile-dir", "", "Directory for load-phase CPU and delta allocs pprof artifacts; disabled when empty")
 	fs.StringVar(&cfg.PrepareProfileDir, "prepare-profile-dir", "", "Directory for query-ready preparation CPU and delta allocs pprof artifacts; disabled when empty")
@@ -694,7 +694,7 @@ func runTreeDBBenchmarkWithOpener(cfg runConfig, open backendOpener) (runResult,
 		}
 	}
 	var reopenBeforePrepSec float64
-	if cfg.QueryMode == queryModeFirstTouchAfterOpen || isFullPreparedColumnStoreLayout(cfg.StorageLayout) {
+	if !cfg.SkipLoad && (cfg.QueryMode == queryModeFirstTouchAfterOpen || isFullPreparedColumnStoreLayout(cfg.StorageLayout)) {
 		reopenBeforePrepStart := time.Now()
 		closeBackend := cleanup
 		if err := closeBackend(); err != nil {
@@ -898,7 +898,7 @@ func validateQueryModeAttempts(queryMode string, tries int) error {
 
 const (
 	defaultQueryReadyMaxInFlightBytes100M  int64 = 8 << 30
-	defaultQueryReadyMaxInFlightBytes1000M int64 = 64 << 30
+	defaultQueryReadyMaxInFlightBytes1000M int64 = 100 << 30
 )
 
 func effectiveQueryReadyMaxInFlightBytes(cfg runConfig) int64 {
